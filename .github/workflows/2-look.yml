@@ -3,9 +3,14 @@ name: 2 - Look deeper
 on:
   workflow_dispatch:
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   look:
-    runs-on: macos-latest
+    runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - name: Fetch the app from Releases
         env:
@@ -19,21 +24,23 @@ jobs:
         run: |
           APP=$(ls -d work/Payload/*.app)
           FW="$APP/Frameworks/NetflixGames.framework/NetflixGames"
-          strings -a "$FW" | grep -iE "subscri|entitle|logged|signin|signed|authoriz|canplay|premium" | sort -u | head -120 > work/sdk.txt || true
+          tr -c '[:print:]' '\n' < "$FW" | grep -iE "subscri|entitle|logged|signin|signed|authoriz|canplay|premium" | sort -u | head -120 > work/sdk.txt || true
           cat work/sdk.txt
 
       - name: Read the game's names
         run: |
           APP=$(ls -d work/Payload/*.app)
-          strings -a "$APP/Frameworks/UnityFramework.framework/UnityFramework" | grep -iE "netflix|subscri|entitle|logged|signin|authoriz" | sort -u | head -200 > work/game.txt || true
+          tr -c '[:print:]' '\n' < "$APP/Frameworks/UnityFramework.framework/UnityFramework" | grep -iE "netflix|subscri|entitle|logged|signin|authoriz" | sort -u | head -200 > work/game.txt || true
           cat work/game.txt
 
-      - name: Get the metadata dumper
+      - name: Get the metadata dumpers
         run: |
+          curl -sLO https://github.com/Doppelglower/Il2CppDumper/releases/download/v1.0.1/Il2CppDumper-v1.0.1-win-x64-net8.0.zip
+          unzip -o Il2CppDumper-v1.0.1-win-x64-net8.0.zip -d dumper-a || true
           curl -sLO https://github.com/c01ns/Il2CppDumper/releases/download/v108.0/Il2CppDumper-net8.0.zip
-          unzip -o Il2CppDumper-net8.0.zip -d dumper
-          ls dumper | head -20
-          cat > dumper/config.json <<'CFG'
+          unzip -o Il2CppDumper-net8.0.zip -d dumper-b || true
+          for d in dumper-a dumper-b; do
+            cat > "$d/config.json" <<'CFG'
           {
             "DumpMethod": true,
             "DumpField": true,
@@ -52,27 +59,42 @@ jobs:
             "NoRedirectedPointer": false
           }
           CFG
+            ls -lh "$d" | head -20
+          done
 
       - name: Dump the game's guest list
         continue-on-error: true
         run: |
           APP=$(ls -d work/Payload/*.app)
+          BIN="$(pwd)/$APP/Frameworks/UnityFramework.framework/UnityFramework"
+          META="$(pwd)/$APP/Data/Managed/Metadata/global-metadata.dat"
+          OUT="$(pwd)/work/il2cpp"
+          OK=0
           {
-            echo "=== binary ==="
-            ls -lh "$APP/Frameworks/UnityFramework.framework/UnityFramework" || true
-            echo "=== metadata ==="
-            ls -lh "$APP/Data/Managed/Metadata/global-metadata.dat" || true
-            echo "=== dumper contents ==="
-            ls -lh dumper || true
-            echo "=== run ==="
-            cd dumper
-            dotnet Il2CppDumper.dll "../$APP/Frameworks/UnityFramework.framework/UnityFramework" "../$APP/Data/Managed/Metadata/global-metadata.dat" ../work/il2cpp
-            echo "=== exit code: $? ==="
-            cd ..
-            echo "=== output files ==="
-            ls -lh work/il2cpp || true
+            echo "=== binary ==="; ls -lh "$BIN" || true
+            echo "=== metadata ==="; ls -lh "$META" || true
+
+            echo "=== attempt 1: dumper-a (v39 build) ==="
+            if [ -f dumper-a/Il2CppDumper.exe ]; then
+              ( cd dumper-a && ./Il2CppDumper.exe "$BIN" "$META" "$OUT" ) && OK=1
+              echo "=== attempt 1 exit: $? ==="
+            else
+              echo "dumper-a exe not found"
+            fi
+
+            if [ "$OK" -eq 0 ]; then
+              echo "=== attempt 2: dumper-b (net8 cross-platform) ==="
+              if [ -f dumper-b/Il2CppDumper.dll ]; then
+                ( cd dumper-b && dotnet Il2CppDumper.dll "$BIN" "$META" "$OUT" ) && OK=1
+                echo "=== attempt 2 exit: $? ==="
+              else
+                echo "dumper-b dll not found"
+              fi
+            fi
+
+            echo "=== output files ==="; ls -lh "$OUT" || true
             echo "=== matches ==="
-            grep -nE "Netflix|Subscri|Entitle|Logged|SignIn|PlayerAccess" work/il2cpp/dump.cs | head -300 || true
+            grep -nE "Netflix|Subscri|Entitle|Logged|SignIn|PlayerAccess" "$OUT/dump.cs" | head -300 || true
           } 2>&1 | tee work/dump-output.txt
 
       - name: Hand back everything
