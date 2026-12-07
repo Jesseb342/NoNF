@@ -1,0 +1,85 @@
+name: 4 - Patch
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Fetch the app from Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
+          cd work && unzip -o *.ipa
+
+      - name: Patch the membership getter
+        run: |
+          BIN="work/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+          ls -lh "$BIN"
+          cat > patch.py <<'PY'
+          import struct, sys
+
+          path = sys.argv[1]
+          rva = int(sys.argv[2], 16)
+          payload = bytes([0x60, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6])  # mov w0, #3 ; ret
+
+          d = bytearray(open(path, "rb").read())
+          magic, = struct.unpack_from("<I", d, 0)
+          assert magic == 0xFEEDFACF, f"not a 64-bit Mach-O: {hex(magic)}"
+          ncmds, = struct.unpack_from("<I", d, 16)
+
+          off = 32
+          base = None
+          segs = []
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<II", d, off)
+              if cmd == 0x19:
+                  segname = d[off + 8:off + 24].rstrip(b"\0").decode()
+                  vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", d, off + 24)
+                  segs.append((segname, vmaddr, vmsize, fileoff))
+                  if segname == "__TEXT":
+                      base = vmaddr
+              off += cmdsize
+
+          assert base is not None, "no __TEXT segment"
+          addr = base + rva
+
+          for segname, vmaddr, vmsize, fileoff in segs:
+              if vmaddr <= addr < vmaddr + vmsize:
+                  fo = fileoff + (addr - vmaddr)
+                  break
+          else:
+              raise SystemExit(f"address {hex(addr)} not in any segment")
+
+          print(f"imagebase={hex(base)} va={hex(addr)} file_offset={hex(fo)}")
+          print("before:", d[fo:fo + 16].hex())
+          d[fo:fo + 8] = payload
+          print("after: ", d[fo:fo + 16].hex())
+          open(path, "wb").write(d)
+          PY
+          python3 patch.py "$BIN" 0x2D829F0
+
+      - name: Verify and repack
+        run: |
+          BIN="work/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+          python3 - "$BIN" <<'PY'
+          import struct, sys
+          d = open(sys.argv[1], "rb").read()
+          print("size:", len(d))
+          PY
+          cd work && rm -f ../patched.ipa && zip -r -q ../patched.ipa Payload && cd ..
+          ls -lh patched.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patched-ipa
+          path: patched.ipa
+          retention-days: 7
