@@ -1,0 +1,70 @@
+name: 2 - Patch game
+on:
+  workflow_dispatch:
+    inputs:
+      type_name:
+        description: "Class name, e.g. Netflix.Auth.NetflixAuthManager"
+        required: true
+      method_name:
+        description: "Method name, e.g. get_IsSubscribed"
+        required: true
+
+jobs:
+  patch:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch the app from Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
+          cd work && unzip -o *.ipa
+
+      - name: Build the patching tool
+        run: |
+          dotnet new console -o tool
+          cd tool
+          dotnet add package Mono.Cecil
+          cat > Program.cs <<'CS'
+          using Mono.Cecil;
+          using Mono.Cecil.Cil;
+
+          IEnumerable<TypeDefinition> Walk(TypeDefinition t) {
+            yield return t;
+            foreach (var n in t.NestedTypes) foreach (var x in Walk(n)) yield return x;
+          }
+
+          var asm = AssemblyDefinition.ReadAssembly(args[0]);
+          var type = asm.MainModule.Types.SelectMany(Walk).First(t => t.FullName == args[1]);
+          var method = type.Methods.First(m => m.Name == args[2]);
+          var il = method.Body.GetILProcessor();
+          method.Body.Instructions.Clear();
+          method.Body.Variables.Clear();
+          if (method.ReturnType.FullName != "System.Void") il.Emit(OpCodes.Ldc_I4_1);
+          il.Emit(OpCodes.Ret);
+          asm.Write(args[0] + ".new");
+          Console.WriteLine($"Patched {args[1]}.{args[2]}");
+          CS
+          dotnet build -c Release -o out
+
+      - name: Apply it
+        run: |
+          APP=$(ls -d work/Payload/*.app)
+          DLL=$(find "$APP" -name "Assembly-CSharp.dll" | head -1)
+          echo "Patching $DLL"
+          dotnet tool/out/tool.dll "$DLL" "${{ inputs.type_name }}" "${{ inputs.method_name }}"
+          mv "$DLL.new" "$DLL"
+
+      - name: Repackage and hand back
+        run: |
+          cd work && rm -f ../patched.ipa && zip -r ../patched.ipa Payload
+          cd .. && ls -lh patched.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patched-ipa
+          path: patched.ipa
+          retention-days: 7
