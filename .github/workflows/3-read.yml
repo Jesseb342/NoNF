@@ -1,0 +1,41 @@
+name: 3 - Read sections
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pull the dump from the last run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          RUN=$(gh run list --repo "${{ github.repository }}" --workflow 2-look.yml --status success --limit 1 --json databaseId -q '.[0].databaseId')
+          echo "run: $RUN"
+          gh run download "$RUN" --repo "${{ github.repository }}" --name deeper --dir work
+          ls -lh work
+
+      - name: Launch screen
+        run: sed -n '409490,409620p' work/dump.cs
+
+      - name: Access button controller
+        run: sed -n '418900,419000p' work/dump.cs
+
+      - name: PlayerAccessInfo
+        run: sed -n '733880,734010p' work/dump.cs
+
+      - name: SDK initialisation
+        run: sed -n '764700,764820p' work/dump.cs
+
+      - name: Access members and boot classes
+        run: |
+          echo "=== access flags ==="
+          grep -nE "HasAccess|CanPlay|IsAllowed|AccessGranted|IsAccessValid|bool .*Access" work/dump.cs | head -80
+          echo "=== boot / auth classes ==="
+          grep -nE "class .*(LaunchScreen|Bootstrap|Startup|BootFlow|AuthManager|Gate)" work/dump.cs | head -60
