@@ -21,21 +21,41 @@ jobs:
           gh run download "$RUN" --repo "${{ github.repository }}" --name deeper --dir work
           ls -lh work
 
-      - name: Launch screen
-        run: sed -n '409490,409620p' work/dump.cs
-
-      - name: Access button controller
-        run: sed -n '418900,419000p' work/dump.cs
-
-      - name: PlayerAccessInfo
-        run: sed -n '733880,734010p' work/dump.cs
-
-      - name: SDK initialisation
-        run: sed -n '764700,764820p' work/dump.cs
-
-      - name: Access members and boot classes
+      - name: Collect everything
+        continue-on-error: true
         run: |
-          echo "=== access flags ==="
-          grep -nE "HasAccess|CanPlay|IsAllowed|AccessGranted|IsAccessValid|bool .*Access" work/dump.cs | head -80
-          echo "=== boot / auth classes ==="
-          grep -nE "class .*(LaunchScreen|Bootstrap|Startup|BootFlow|AuthManager|Gate)" work/dump.cs | head -60
+          {
+            echo "########## MembershipStatus enum ##########"
+            N=$(grep -n "enum MembershipStatus" work/dump.cs | head -1 | cut -d: -f1)
+            echo "at line: $N"
+            if [ -n "$N" ]; then sed -n "$((N-6)),$((N+30))p" work/dump.cs; fi
+
+            echo "########## Access feature abstract ##########"
+            sed -n '732870,732960p' work/dump.cs
+
+            echo "########## Access feature implementation ##########"
+            sed -n '738500,738620p' work/dump.cs
+
+            echo "########## Access feature property ##########"
+            sed -n '742460,742600p' work/dump.cs
+
+            echo "########## MembershipStatus refs ##########"
+            grep -n "MembershipStatus" work/dump.cs | head -60
+
+            echo "########## Membership property refs ##########"
+            grep -n "get_Membership\|\.Membership" work/dump.cs | head -60
+
+            echo "########## PlayerAccessInfo refs ##########"
+            grep -n "PlayerAccessInfo" work/dump.cs | head -60
+
+            echo "########## boot classes ##########"
+            grep -nE "class .*(Boot|Startup|Initialis|Initializ|Gate|Splash|SplashScreen)" work/dump.cs | head -60
+          } 2>&1 | tee work/sections.txt
+
+      - name: Hand it back
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sections
+          path: work/sections.txt
+          retention-days: 7
