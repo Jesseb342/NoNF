@@ -15,11 +15,6 @@ jobs:
           gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
           cd work && unzip -o *.ipa
 
-      - name: List the managed folder
-        run: |
-          APP=$(ls -d work/Payload/*.app)
-          find "$APP/Data/Managed" | head -40
-
       - name: Read the Netflix SDK's names
         run: |
           APP=$(ls -d work/Payload/*.app)
@@ -35,21 +30,50 @@ jobs:
 
       - name: Get the metadata dumper
         run: |
-          curl -sLO https://github.com/Perfare/Il2CppDumper/releases/download/v6.7.46/Il2CppDumper-net7-v6.7.46.zip
-          unzip -o Il2CppDumper-net7-v6.7.46.zip -d dumper
-          ls -R dumper | head -20
+          curl -sLO https://github.com/c01ns/Il2CppDumper/releases/download/v108.0/Il2CppDumper-net8.0.zip
+          unzip -o Il2CppDumper-net8.0.zip -d dumper
+          ls dumper | head -20
+          cat > dumper/config.json <<'CFG'
+          {
+            "DumpMethod": true,
+            "DumpField": true,
+            "DumpProperty": true,
+            "DumpAttribute": true,
+            "DumpFieldOffset": true,
+            "DumpMethodOffset": true,
+            "DumpTypeDefIndex": true,
+            "GenerateDummyDll": true,
+            "GenerateScript": true,
+            "DummyDllAddToken": true,
+            "RequireAnyKey": false,
+            "ForceIl2CppVersion": false,
+            "ForceVersion": 31,
+            "ForceDump": false,
+            "NoRedirectedPointer": false
+          }
+          CFG
 
       - name: Dump the game's guest list
         continue-on-error: true
-        env:
-          DOTNET_ROLL_FORWARD: LatestMajor
         run: |
           APP=$(ls -d work/Payload/*.app)
-          DLL=$(find dumper -name "Il2CppDumper.dll" | head -1)
-          dotnet "$DLL" "$APP/Frameworks/UnityFramework.framework/UnityFramework" "$APP/Data/Managed/Metadata/global-metadata.dat" work/il2cpp
-          ls -lh work/il2cpp
-          grep -nE "Netflix|Subscri|Entitle|Logged|SignIn" work/il2cpp/dump.cs | head -150 > work/hits.txt || true
-          cat work/hits.txt
+          {
+            echo "=== binary ==="
+            ls -lh "$APP/Frameworks/UnityFramework.framework/UnityFramework" || true
+            echo "=== metadata ==="
+            ls -lh "$APP/Data/Managed/Metadata/global-metadata.dat" || true
+            echo "=== dumper contents ==="
+            ls -lh dumper || true
+            echo "=== run ==="
+            cd dumper
+            dotnet Il2CppDumper.dll "../$APP/Frameworks/UnityFramework.framework/UnityFramework" "../$APP/Data/Managed/Metadata/global-metadata.dat" ../work/il2cpp
+            echo "=== exit code: $? ==="
+            cd ..
+            echo "=== output files ==="
+            ls -lh work/il2cpp || true
+            echo "=== matches ==="
+            grep -nE "Netflix|Subscri|Entitle|Logged|SignIn|PlayerAccess" work/il2cpp/dump.cs | head -300 || true
+          } 2>&1 | tee work/dump-output.txt
 
       - name: Hand back everything
         if: always()
@@ -57,8 +81,8 @@ jobs:
         with:
           name: deeper
           path: |
+            work/dump-output.txt
             work/sdk.txt
             work/game.txt
-            work/hits.txt
             work/il2cpp/dump.cs
           retention-days: 7
