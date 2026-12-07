@@ -20,19 +20,6 @@ jobs:
           gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
           cd work && unzip -o *.ipa
 
-      - name: Read the Netflix SDK's names
-        run: |
-          APP=$(ls -d work/Payload/*.app)
-          FW="$APP/Frameworks/NetflixGames.framework/NetflixGames"
-          tr -c '[:print:]' '\n' < "$FW" | grep -iE "subscri|entitle|logged|signin|signed|authoriz|canplay|premium" | sort -u | head -120 > work/sdk.txt || true
-          cat work/sdk.txt
-
-      - name: Read the game's names
-        run: |
-          APP=$(ls -d work/Payload/*.app)
-          tr -c '[:print:]' '\n' < "$APP/Frameworks/UnityFramework.framework/UnityFramework" | grep -iE "netflix|subscri|entitle|logged|signin|authoriz" | sort -u | head -200 > work/game.txt || true
-          cat work/game.txt
-
       - name: Get the metadata dumpers
         run: |
           curl -sLO https://github.com/Doppelglower/Il2CppDumper/releases/download/v1.0.1/Il2CppDumper-v1.0.1-win-x64-net8.0.zip
@@ -66,15 +53,16 @@ jobs:
         continue-on-error: true
         run: |
           APP=$(ls -d work/Payload/*.app)
-          BIN="$(pwd)/$APP/Frameworks/UnityFramework.framework/UnityFramework"
-          META="$(pwd)/$APP/Data/Managed/Metadata/global-metadata.dat"
-          OUT="$(pwd)/work/il2cpp"
+          BIN=$(cygpath -w "$(pwd)/$APP/Frameworks/UnityFramework.framework/UnityFramework")
+          META=$(cygpath -w "$(pwd)/$APP/Data/Managed/Metadata/global-metadata.dat")
+          OUT=$(cygpath -w "$(pwd)/work/il2cpp")
+          mkdir -p work/il2cpp
           OK=0
           {
-            echo "=== binary ==="; ls -lh "$BIN" || true
-            echo "=== metadata ==="; ls -lh "$META" || true
+            echo "=== binary: $BIN ==="
+            echo "=== output: $OUT ==="
 
-            echo "=== attempt 1: dumper-a (v39 build) ==="
+            echo "=== attempt 1 ==="
             if [ -f dumper-a/Il2CppDumper.exe ]; then
               ( cd dumper-a && ./Il2CppDumper.exe "$BIN" "$META" "$OUT" ) && OK=1
               echo "=== attempt 1 exit: $? ==="
@@ -83,7 +71,7 @@ jobs:
             fi
 
             if [ "$OK" -eq 0 ]; then
-              echo "=== attempt 2: dumper-b (net8 cross-platform) ==="
+              echo "=== attempt 2 ==="
               if [ -f dumper-b/Il2CppDumper.dll ]; then
                 ( cd dumper-b && dotnet Il2CppDumper.dll "$BIN" "$META" "$OUT" ) && OK=1
                 echo "=== attempt 2 exit: $? ==="
@@ -92,9 +80,17 @@ jobs:
               fi
             fi
 
-            echo "=== output files ==="; ls -lh "$OUT" || true
-            echo "=== matches ==="
-            grep -nE "Netflix|Subscri|Entitle|Logged|SignIn|PlayerAccess" "$OUT/dump.cs" | head -300 || true
+            echo "=== hunting for dump.cs ==="
+            DUMP=$(find . -name "dump.cs" | head -1)
+            echo "found: $DUMP"
+            if [ -n "$DUMP" ]; then
+              cp "$DUMP" work/dump.cs
+              echo "=== lines ==="; wc -l work/dump.cs
+              echo "=== netflix types ==="
+              grep -nE "class .*Netflix|Netflix.*class |NetflixSdk" work/dump.cs | head -120
+              echo "=== candidates ==="
+              grep -nE "PlayerAccess|IsSubscribed|IsSignedIn|Entitle|AuthCheck|GuestMode|IsLoggedIn|IsAuthoriz" work/dump.cs | head -250
+            fi
           } 2>&1 | tee work/dump-output.txt
 
       - name: Hand back everything
@@ -104,7 +100,5 @@ jobs:
           name: deeper
           path: |
             work/dump-output.txt
-            work/sdk.txt
-            work/game.txt
-            work/il2cpp/dump.cs
+            work/dump.cs
           retention-days: 7
