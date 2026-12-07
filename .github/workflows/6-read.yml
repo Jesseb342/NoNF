@@ -1,0 +1,55 @@
+name: 6 - Read access api
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pull the dump from the last run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          RUN=$(gh run list --repo "${{ github.repository }}" --workflow 2-look.yml --status success --limit 1 --json databaseId -q '.[0].databaseId')
+          gh run download "$RUN" --repo "${{ github.repository }}" --name deeper --dir work
+          ls -lh work
+
+      - name: Collect
+        continue-on-error: true
+        run: |
+          {
+            echo "########## BitcodeInitializer ##########"
+            sed -n '422740,422820p' work/dump.cs
+
+            echo "########## mock anything ##########"
+            grep -nE "Mock|Fake|Dummy|Stub|Editor" work/dump.cs | grep -viE "mockito" | head -80
+
+            echo "########## sign-in / login classes ##########"
+            grep -nE "class .*(SignIn|Login|Onboard|Welcome|Auth)" work/dump.cs | head -60
+
+            echo "########## access api base ##########"
+            grep -nE "class .*AccessApi|interface .*AccessApi" work/dump.cs | head -30
+
+            echo "########## access changed plumbing ##########"
+            sed -n '740090,740270p' work/dump.cs
+
+            echo "########## all ngp externs ##########"
+            grep -n "ngp_" work/dump.cs | head -60
+
+            echo "########## NetflixResult ##########"
+            grep -n "NetflixResult" work/dump.cs | head -40
+          } 2>&1 | tee work/access.txt
+
+      - name: Hand it back
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: access
+          path: work/access.txt
+          retention-days: 7
