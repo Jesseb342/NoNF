@@ -1,0 +1,62 @@
+name: 2 - Look deeper
+
+on:
+  workflow_dispatch:
+
+jobs:
+  look:
+    runs-on: macos-latest
+    steps:
+      - name: Fetch the app from Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
+          cd work && unzip -o *.ipa
+
+      - name: List the managed folder
+        run: |
+          APP=$(ls -d work/Payload/*.app)
+          find "$APP/Data/Managed" | head -40
+
+      - name: Read the Netflix SDK's names
+        run: |
+          APP=$(ls -d work/Payload/*.app)
+          FW="$APP/Frameworks/NetflixGames.framework/NetflixGames"
+          strings -a "$FW" | grep -iE "subscri|entitle|logged|signin|signed|authoriz|canplay|premium" | sort -u | head -120 > work/sdk.txt || true
+          cat work/sdk.txt
+
+      - name: Read the game's names
+        run: |
+          APP=$(ls -d work/Payload/*.app)
+          strings -a "$APP/Frameworks/UnityFramework.framework/UnityFramework" | grep -iE "netflix|subscri|entitle|logged|signin|authoriz" | sort -u | head -200 > work/game.txt || true
+          cat work/game.txt
+
+      - name: Get the metadata dumper
+        run: |
+          URL=$(curl -sL https://api.github.com/repos/Perfare/Il2CppDumper/releases/latest | grep -o 'https://[^"]*net8[^"]*\.zip' | head -1)
+          echo "Downloading: $URL"
+          curl -sLO "$URL"
+          unzip -o Il2CppDumper*.zip -d dumper
+          ls -R dumper | head -20
+
+      - name: Dump the game's guest list
+        run: |
+          APP=$(ls -d work/Payload/*.app)
+          DLL=$(find dumper -name "Il2CppDumper.dll" | head -1)
+          dotnet "$DLL" "$APP/Frameworks/UnityFramework.framework/UnityFramework" "$APP/Data/Managed/Metadata/global-metadata.dat" work/il2cpp
+          ls -lh work/il2cpp
+          grep -nE "Netflix|Subscri|Entitle|Logged|SignIn" work/il2cpp/dump.cs | head -150 > work/hits.txt || true
+          cat work/hits.txt
+
+      - name: Hand back everything
+        uses: actions/upload-artifact@v4
+        with:
+          name: deeper
+          path: |
+            work/sdk.txt
+            work/game.txt
+            work/hits.txt
+            work/il2cpp/dump.cs
+          retention-days: 7
