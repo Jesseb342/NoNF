@@ -1,0 +1,106 @@
+name: 11 - Read the payload contract
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Fetch the app from Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
+          cd work && unzip -o *.ipa
+
+      - name: Pull the dump
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work/dump
+          RUN=$(gh run list --repo "${{ github.repository }}" --workflow 2-look.yml --status success --limit 1 --json databaseId -q '.[0].databaseId')
+          gh run download "$RUN" --repo "${{ github.repository }}" --name deeper --dir work/dump
+
+      - name: Tools
+        run: |
+          mkdir -p work
+          exec > >(tee -a work/report.txt) 2>&1
+          command -v llvm-objdump || (sudo apt-get update -qq && sudo apt-get install -y llvm >/dev/null)
+
+      - name: Disassemble the block invoke
+        run: |
+          mkdir -p work
+          exec > >(tee -a work/report.txt) 2>&1
+          FW="work/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
+          cat > slice.py <<'PY'
+          import struct, sys
+          raw = open(sys.argv[1], "rb").read()
+          magic, = struct.unpack_from(">I", raw, 0)
+          if magic != 0xCAFEBABE:
+              open(sys.argv[2], "wb").write(raw)
+              sys.exit()
+          nfat, = struct.unpack_from(">I", raw, 4)
+          for i in range(nfat):
+              o = 8 + i * 20
+              cputype, cpusubtype, offset, size, align = struct.unpack_from(">IIIII", raw, o)
+              if cputype == 0x0100000C and cpusubtype == 0:
+                  open(sys.argv[2], "wb").write(raw[offset:offset + size])
+                  sys.exit()
+          raise SystemExit("no slice")
+          PY
+          python3 slice.py "$FW" work/ng.bin
+          cat > window.py <<'PY'
+          import subprocess, re, sys
+          lo, hi = int(sys.argv[1], 16), int(sys.argv[2], 16)
+          out = subprocess.run(["llvm-objdump", "--macho", "--disassemble", sys.argv[3]],
+                               capture_output=True, text=True).stdout
+          n = 0
+          for line in out.splitlines():
+              m = re.match(r"\s*([0-9a-fA-F]+):", line)
+              if m and lo <= int(m.group(1), 16) <= hi:
+                  print(line)
+                  n += 1
+          print(f"[{n} instructions {hex(lo)}..{hex(hi)}]")
+          PY
+          echo "===== block invoke @ 0x64cec (how tracker+dispatcher are used) ====="
+          python3 window.py 0x64cec 0x64e40 work/ng.bin
+
+      - name: Payload contract
+        run: |
+          mkdir -p work
+          exec > >(tee -a work/report.txt) 2>&1
+          D="work/dump/dump.cs"
+          echo "===== result class around 740020 ====="
+          sed -n '740020,740140p' "$D"
+          echo "===== result class around 741830 ====="
+          sed -n '741830,741960p' "$D"
+          echo "===== RequestPlayerAccessAsync state machine ====="
+          sed -n '742890,742995p' "$D"
+          echo "===== MapMembershipStatus body ====="
+          M=$(grep -n "MapMembershipStatus" "$D" | head -1 | cut -d: -f1)
+          echo "at $M"
+          [ -n "$M" ] && sed -n "$((M-10)),$((M+60))p" "$D"
+          echo "===== json key greps ====="
+          grep -n "playerAccessInfo\|playerId\|playerID\|PlayerId\|errorCode" "$D" | head -50
+
+      - name: Size
+        run: |
+          mkdir -p work
+          exec > >(tee -a work/report.txt) 2>&1
+          wc -l work/report.txt
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report
+          path: work/report.txt
+          if-no-files-found: warn
+          retention-days: 7
