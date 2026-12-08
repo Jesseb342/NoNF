@@ -24,13 +24,20 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu llvm python3 >/dev/null
-          command -v aarch64-linux-gnu-as && command -v llvm-objdump && command -v llvm-readelf
+          command -v aarch64-linux-gnu-as
+          command -v llvm-objdump
+          command -v llvm-nm
+          command -v llvm-readelf
 
       - name: Resolve target symbol
         run: |
           mkdir -p work
           exec > >(tee -a work/report.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
           FW="work/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
+          [ -f "$FW" ] || die "NetflixGames framework not found"
+
           cat > resolve.py <<'PY'
           import subprocess, struct, sys, os
           fw = sys.argv[1]
@@ -50,7 +57,11 @@ jobs:
               print(f"fat: arm64 slice {hex(base)} len {length}")
           else:
               print("thin")
+
           open("work/slice.bin", "wb").write(raw[base:base + length])
+          m, = struct.unpack_from("<I", raw[base:base + length], 0)
+          assert m == 0xFEEDFACF, f"slice not 64-bit Mach-O: {hex(m)}"
+
           nm = subprocess.run(["llvm-nm", "-n", "work/slice.bin"], capture_output=True, text=True).stdout
           syms = []
           for line in nm.splitlines():
@@ -60,22 +71,37 @@ jobs:
                   except ValueError: pass
           syms.sort()
           hits = [i for i, s in enumerate(syms) if s[1].endswith("ngp_request_player_access")]
-          assert hits, "symbol not found"
+          if not hits:
+              print("--- all ngp_ symbols ---")
+              for a, nm2 in syms:
+                  if nm2.startswith("_ngp_") or "ngp_" in nm2: print(hex(a), nm2)
+              raise SystemExit("symbol ngp_request_player_access not found")
           i = hits[0]
           addr, name = syms[i]
+          nxt = syms[i + 1][1] if i + 1 < len(syms) else "END"
           size = syms[i + 1][0] - addr if i + 1 < len(syms) else 0x400
-          print(f"symbol {name} va={hex(addr)} size={size} next={syms[i+1][1] if i+1 < len(syms) else 'END'}")
+          print(f"symbol {name} va={hex(addr)} size={size} next={nxt}")
+          if size < 256:
+              raise SystemExit(f"symbol too small: {size} bytes")
           open("work/target.txt", "w").write(f"{addr:x} {size}")
-          print(f"RESOLVE=ok")
+          print("RESOLVE=ok")
           PY
-          python3 resolve.py "$FW"
+          python3 resolve.py "$FW" || die "resolve failed"
+          cat work/target.txt
 
       - name: Build the trampoline at the real address
         run: |
           mkdir -p work
           exec > >(tee -a work/report.txt) 2>&1
-          read VA SIZE < work/target.txt
-          echo "assembling at 0x$VA"
+          die() { echo "FAIL: $*"; exit 1; }
+
+          [ -s work/target.txt ] || die "work/target.txt missing or empty - did Resolve succeed?"
+          read -r VA SIZE < work/target.txt
+          [ -n "$VA" ]   || die "VA empty"
+          [ -n "$SIZE" ] || die "SIZE empty"
+          echo "target va=0x$VA size=$SIZE"
+          [ "$SIZE" -gt 256 ] || die "symbol gap too small ($SIZE)"
+
           cat > stub.S <<'ASM'
                   .text
                   . = TARGET
@@ -120,7 +146,7 @@ jobs:
                   b.pl    rev_loop
                   adrp    x1, post
                   add     x1, x1, :lo12:post
-                  mov     x2, #(post_end - post)
+                  mov     x2, #91
                   bl      copy
                   mov     x0, x20
                   mov     x1, x19
@@ -148,25 +174,47 @@ jobs:
                   .ascii  ",\"error\":{\"code\":0,\"message\":\"\"},\"playerAccessInfo\":{\"playerID\":\"1\",\"membershipStatus\":3}}"
                   .byte   0
           post_end:
+                  .if (post_end - post) != 91
+                  .error "post length changed - update the mov x2 immediate"
+                  .endif
           ASM
-          aarch64-linux-gnu-as --defsym TARGET=0x$VA stub.S -o work/stub.o
-          aarch64-linux-gnu-objcopy -O binary --only-section=.text work/stub.o work/stub.padded
-          SZ=$(llvm-readelf -S work/stub.o | awk '/\.text/{print strtonum("0x"$6)}')
-          echo "section size: $SZ"
-          tail -c "$SZ" work/stub.padded > work/stub.bin
-          echo "stub bytes: $(stat -c%s work/stub.bin)"
-          llvm-objdump -d work/stub.o | sed -n '1,80p'
+
+          aarch64-linux-gnu-as --defsym TARGET=0x$VA stub.S -o work/stub.o || die "assembly failed"
+
+          llvm-nm work/stub.o > work/syms.txt || die "llvm-nm failed"
+          START=$(awk '$3=="main"{print $1}' work/syms.txt)
+          END=$(awk '$3=="post_end"{print $1}' work/syms.txt)
+          echo "main=0x$START post_end=0x$END"
+          [ -n "$START" ] && [ -n "$END" ] || die "could not read main/post_end from symbol table"
+          LEN=$(( 0x$END - 0x$START ))
+          echo "stub length: $LEN"
+          [ "$LEN" -gt 0 ] || die "computed length $LEN"
+
+          aarch64-linux-gnu-objcopy -O binary --only-section=.text work/stub.o work/stub.padded || die "objcopy failed"
+          echo "padded size: $(stat -c%s work/stub.padded)"
+          tail -c "$LEN" work/stub.padded > work/stub.bin || die "tail failed"
+          [ "$(stat -c%s work/stub.bin)" = "$LEN" ] || die "blob size mismatch"
+
+          HDR=$(od -An -tx1 -N4 work/stub.bin | tr -d ' \n')
+          echo "first word: $HDR"
+          [ "$HDR" = "ff8304d1" ] || die "prologue mismatch: got $HDR want ff8304d1 (sub sp,sp,#0x120)"
+          echo "RESULT_BUILD=ok bytes=$LEN"
+          llvm-objdump -d work/stub.o | sed -n '1,80p' || true
 
       - name: Static verification
         run: |
           mkdir -p work
           exec > >(tee -a work/report.txt) 2>&1
-          read VA SIZE < work/target.txt
+          die() { echo "FAIL: $*"; exit 1; }
+
+          read -r VA SIZE < work/target.txt
+          llvm-readelf -r work/stub.o | grep -E "R_AARCH64" > work/relocs.txt || true
+          echo "relocations: $(wc -l < work/relocs.txt)"
+
           cat > check.py <<'PY'
           import struct, sys, json
           blob = open("work/stub.bin", "rb").read()
-          va = int(sys.argv[1], 16)
-          size = int(sys.argv[2])
+          va = int(sys.argv[1], 16); size = int(sys.argv[2])
           fail = []
           def bad(m): fail.append(m)
 
@@ -174,15 +222,14 @@ jobs:
           PRE = '{"tracker":'
           if PRE.encode() not in blob: bad("prefix missing")
           if POST.encode() not in blob: bad("postfix missing")
-          if not blob.endswith(b"}}").__class__: pass
-          if blob.count(b"\x00") != 1: bad(f"NUL count {blob.count(b'\\x00')}, expected 1")
+          if blob.count(b"\x00") != 1: bad("NUL count != 1")
           if not blob.endswith(b"\x00"): bad("blob does not end with NUL")
           if len(POST) + 1 != 91: bad(f"post len {len(POST)+1} != 91")
           if b"\x62\x0b\x80\xd2" not in blob: bad("mov x2,#91 not found")
 
+          if len(blob) % 4: bad("blob not word aligned")
           n = len(blob) // 4
           words = struct.unpack_from(f"<{n}I", blob, 0)
-          if len(blob) % 4: bad("blob not word aligned")
 
           def adrp_target(w, pc):
               imm = (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)
@@ -195,42 +242,50 @@ jobs:
 
           found = []
           for i, w in enumerate(words):
-              if (w & 0x9F00001F) == 0x90000000:
+              if (w & 0xFF00001F) == 0x90000000:
                   pc = va + i * 4
-                  tgt_page = adrp_target(w, pc)
                   rd = w & 0x1F
-                  if i + 1 >= n: bad(f"adrp@{hex(pc)} at end"); continue
+                  tgt_page = adrp_target(w, pc)
+                  if i + 1 >= n:
+                      bad(f"adrp@{hex(pc)} at end"); continue
                   nxt = words[i + 1]
-                  if (nxt & 0xFFC003FF) != 0x91000000 or (nxt & 0x1F) != rd:
+                  if (nxt & 0xFFFFFFE0) != 0x91000000 or (nxt & 0x1F) != rd:
                       bad(f"adrp@{hex(pc)} not followed by add x{rd}"); continue
-                  imm12 = (nxt >> 10) & 0xFFF
-                  resolved = tgt_page + imm12
+                  resolved = tgt_page + ((nxt >> 10) & 0xFFF)
                   want = {va + pre_off, va + post_off}
+                  print(f"  adrp/add@{hex(pc)} -> {hex(resolved)}")
                   if resolved in want:
                       found.append(resolved)
                   else:
-                      bad(f"adrp/add@{hex(pc)} resolves {hex(resolved)}, want one of {[hex(x) for x in want]}")
-          if len(found) != 2: bad(f"resolved {len(found)}/2 data refs")
+                      bad(f"adrp/add@{hex(pc)} resolves {hex(resolved)}, want {[hex(x) for x in want]}")
+          if len(found) != 2:
+              bad(f"resolved {len(found)}/2 data refs")
 
           for i, w in enumerate(words):
               if (w & 0xFC000000) == 0x14000000:
-                  off = w & 0x3FFFFFF
-                  if off & 0x2000000: off -= 0x4000000
-                  t = (i * 4) + off * 4
+                  o = w & 0x3FFFFFF
+                  if o & 0x2000000: o -= 0x4000000
+                  t = i * 4 + o * 4
                   if not (0 <= t < len(blob)): bad(f"b@{hex(va+i*4)} -> +{t} out of blob")
                   elif t % 4: bad(f"b@{hex(va+i*4)} -> unaligned +{t}")
               if (w & 0xFF000010) == 0x54000000:
-                  off = (w >> 5) & 0x7FFFF
-                  if off & 0x40000: off -= 0x80000
-                  t = (i * 4) + off * 4
-                  if not (0 <= t < len(blob)): bad(f"cb@{hex(va+i*4)} -> +{t} out of blob")
+                  o = (w >> 5) & 0x7FFFF
+                  if o & 0x40000: o -= 0x80000
+                  t = i * 4 + o * 4
+                  if not (0 <= t < len(blob)): bad(f"b.cond@{hex(va+i*4)} -> +{t} out of blob")
+              if (w & 0x7E000000) == 0x34000000:
+                  o = (w >> 5) & 0x7FFFF
+                  if o & 0x40000: o -= 0x80000
+                  t = i * 4 + o * 4
+                  if not (0 <= t < len(blob)): bad(f"cbz/cbnz@{hex(va+i*4)} -> +{t} out of blob")
 
-          def build(tracker):
+          def build(t):
               d = ""
-              if tracker == 0: d = "0"
+              if t == 0:
+                  d = "0"
               else:
-                  while tracker:
-                      d += chr(48 + tracker % 10); tracker //= 10
+                  while t:
+                      d += chr(48 + t % 10); t //= 10
                   d = d[::-1]
               return PRE + d + POST
 
@@ -242,7 +297,7 @@ jobs:
                   bad(f"tracker {t}: invalid JSON ({e})"); continue
               if o["tracker"] != t: bad(f"tracker {t} round-trips to {o['tracker']}")
               if o["playerAccessInfo"]["membershipStatus"] != 3: bad("membershipStatus != 3")
-              if len(s) + 1 > 0x80: bad(f"tracker {t}: {len(s)+1} bytes overruns 0x80 buffer")
+              if len(s) + 1 > 0x80: bad(f"tracker {t}: {len(s)+1} bytes overruns buffer")
           print("sample:", build(42))
 
           if len(blob) + 8 > size: bad(f"no room: need {len(blob)+8}, have {size}")
@@ -255,14 +310,16 @@ jobs:
               sys.exit(1)
           print("\n=== STATIC VERIFICATION PASSED ===")
           PY
-          llvm-readelf -r work/stub.o | grep -E "R_AARCH64" > work/relocs.txt || true
-          echo "relocations: $(wc -l < work/relocs.txt)"
-          python3 check.py "$VA" "$SIZE"
+          python3 check.py "$VA" "$SIZE" || die "static verification failed"
 
       - name: Apply the trampoline
         run: |
           exec > >(tee -a work/report.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
           FW="work/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
+          read -r VA SIZE < work/target.txt
+
           cat > apply.py <<'PY'
           import struct, sys
           fw, blob_path = sys.argv[1], sys.argv[2]
@@ -277,7 +334,8 @@ jobs:
                   o = 8 + i * 20
                   ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
                   if ct == 0x0100000C:
-                      base, length = off, sz; break
+                      base, length = off, sz
+                      break
           sl = bytearray(raw[base:base + length])
           assert struct.unpack_from("<I", sl, 0)[0] == 0xFEEDFACF
           ncmds, = struct.unpack_from("<I", sl, 16)
@@ -285,26 +343,27 @@ jobs:
           for _ in range(ncmds):
               cmd, cmdsize = struct.unpack_from("<II", sl, off)
               if cmd == 0x19:
-                  seg = sl[off+8:off+24].rstrip(b"\0").decode()
-                  vmaddr, vmsize, fileoff, fs = struct.unpack_from("<QQQQ", sl, off+24)
+                  seg = sl[off + 8:off + 24].rstrip(b"\0").decode()
+                  vmaddr, vmsize, fileoff, fs = struct.unpack_from("<QQQQ", sl, off + 24)
                   segs.append((seg, vmaddr, vmsize, fileoff))
               off += cmdsize
           for seg, vmaddr, vmsize, fileoff in segs:
               if vmaddr <= va < vmaddr + vmsize:
-                  fo = fileoff + (va - vmaddr); print(f"segment={seg} offset={hex(fo)}"); break
+                  fo = fileoff + (va - vmaddr)
+                  print(f"segment={seg} offset={hex(fo)}")
+                  break
           else:
-              raise SystemExit("not mapped")
-          print("before:", sl[fo:fo+32].hex())
-          sl[fo:fo+len(blob)] = blob
-          if bytes(sl[fo:fo+len(blob)]) != blob:
+              raise SystemExit("address not mapped")
+          print("before:", sl[fo:fo + 32].hex())
+          sl[fo:fo + len(blob)] = blob
+          if bytes(sl[fo:fo + len(blob)]) != blob:
               raise SystemExit("write mismatch")
-          print("after: ", sl[fo:fo+32].hex())
+          print("after: ", sl[fo:fo + 32].hex())
           print("MATCH=ok")
-          raw[base:base+length] = sl
+          raw[base:base + length] = sl
           open(fw, "wb").write(raw)
           PY
-          read VA SIZE < work/target.txt
-          python3 apply.py "$FW" work/stub.bin "$VA"
+          python3 apply.py "$FW" work/stub.bin "$VA" || die "apply failed"
 
       - name: Verify in place
         run: |
@@ -312,7 +371,7 @@ jobs:
           FW="work/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
           llvm-objdump --macho --disassemble "$FW" 2>/dev/null \
             | grep -A 60 "<_ngp_request_player_access>:" | head -64 || true
-          echo "--- expect: sub sp / udiv / msub / strb / blr / ret / adrp targeting .text ---"
+          echo "--- expect: sub sp / udiv / msub / strb / blr / ret ---"
 
       - name: Repack
         run: |
@@ -322,8 +381,14 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: report, path: work/report.txt, retention-days: 7 }
+        with:
+          name: report
+          path: work/report.txt
+          retention-days: 7
 
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: patched-ipa, path: patched.ipa, retention-days: 7 }
+        with:
+          name: patched-ipa
+          path: patched.ipa
+          retention-days: 7
