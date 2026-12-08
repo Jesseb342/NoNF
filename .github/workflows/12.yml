@@ -377,7 +377,6 @@ jobs:
           aarch64-linux-gnu-objcopy -O binary --only-section=.text work/stub.o work/stub.padded || die "objcopy failed"
           tail -c "$RAW_LEN" work/stub.padded > work/stub.raw.bin || die "tail failed"
 
-          # Resolve R_AARCH64_ADR_PREL_PG_HI21 and R_AARCH64_ADD_ABS_LO12_NC in-place for SLOT_DEC
           python3 - "work/stub.o" "work/stub.raw.bin" "work/stub.bin" "$SLOT_DEC" "$LEN" <<'PY' || die "reloc fixup failed"
           import subprocess, sys, struct
 
@@ -400,11 +399,16 @@ jobs:
           applied = 0
           for line in rel_out.splitlines():
               parts = line.split()
-              if len(parts) >= 5 and parts[2].startswith("R_AARCH64_"):
+              r_type = next((tok for tok in parts if tok.startswith("R_AARCH64_")), None)
+              if r_type is not None:
                   r_off = int(parts[0], 16) - slot_va
-                  r_type = parts[2]
-                  addend = int(parts[4], 16) if parts[4].startswith("0x") else int(parts[4])
-                  target = addend  # symbol is in .text already at virtual address slot_va + sym_off
+                  addend = 0
+                  if "+" in parts:
+                      p_idx = parts.index("+")
+                      if p_idx + 1 < len(parts):
+                          tok = parts[p_idx + 1]
+                          addend = int(tok, 16) if not tok.startswith("0x") else int(tok, 16)
+                  target = addend
                   pc = slot_va + r_off
                   if r_type == "R_AARCH64_ADR_PREL_PG_HI21":
                       w, = struct.unpack_from("<I", blob, r_off)
