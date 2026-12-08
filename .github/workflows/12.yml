@@ -204,19 +204,48 @@ jobs:
           VA_DEC=$(( 16#$VA ))
           SEC_ADDR_DEC=$(( 16#$SEC_ADDR ))
           SEC_SIZE_DEC=$(( 10#$SEC_SIZE ))
+          SEC_OFF_DEC=$(( 16#$SEC_OFF ))
 
-          SLOT_DEC=$(( (SEC_ADDR_DEC + SEC_SIZE_DEC - LEN) & ~3 ))
+          CAVE_DEC=$(python3 - "$SEC_OFF_DEC" "$SEC_SIZE_DEC" "$SEC_ADDR_DEC" "$LEN" "$VA_DEC" <<'PY'
+          import sys
+
+          foff, ssize, saddr, ln, va = [int(x) for x in sys.argv[1:]]
+          sl = open("work/slice.bin", "rb").read()
+          sec_bytes = sl[foff:foff + ssize]
+          if len(sec_bytes) != ssize:
+              raise SystemExit("section truncated in slice.bin")
+
+          max_dist = 134217728
+          run_start = None
+          for idx in range(0, len(sec_bytes), 4):
+              word = sec_bytes[idx:idx + 4]
+              if word == b"\x00\x00\x00\x00":
+                  if run_start is None:
+                      run_start = idx
+                  if (idx + 4) - run_start >= ln:
+                      cand_addr = saddr + run_start
+                      if abs(cand_addr - va) < max_dist:
+                          print(cand_addr)
+                          sys.exit(0)
+              else:
+                  run_start = None
+
+          raise SystemExit("no suitable zero cave found")
+          PY
+          ) || die "no zero cave of ${LEN} bytes in range"
+
+          SLOT_DEC="$CAVE_DEC"
           SLOT=$(printf '%x' "$SLOT_DEC")
-          echo "slot: 0x$SLOT  (tail room: $(( SEC_ADDR_DEC + SEC_SIZE_DEC - SLOT_DEC )))"
+          echo "slot: 0x$SLOT  (cave size >= $LEN)"
           [ "$SLOT_DEC" -ge "$SEC_ADDR_DEC" ] || die "slot below section start"
           [ $(( SEC_ADDR_DEC + SEC_SIZE_DEC - SLOT_DEC )) -ge "$LEN" ] || die "section too small for stub"
           DIST=$(( SLOT_DEC - VA_DEC ))
           echo "branch distance: $DIST"
-          [ "$DIST" -gt 0 ] && [ "$DIST" -lt 134217728 ] || die "branch out of range"
+          [ "$DIST" -ne 0 ] && [ "${DIST#-}" -lt 134217728 ] || die "branch out of range"
 
           python3 - "$SEC_OFF" "$SEC_SIZE" "$SEC_ADDR" "$SLOT" "$LEN" <<'PY' || die "slot overlaps live code"
           import sys
-          foff, ssize, saddr, slot, ln = (int(x, 16) if i != 1 and i != 4 else int(x)
+          foff, ssize, saddr, slot, ln = (int(x, 16) if i in (0, 2, 3) else int(x)
                                           for i, x in enumerate(sys.argv[1:]))
           sl = open("work/slice.bin", "rb").read()
           start = foff + (slot - saddr)
