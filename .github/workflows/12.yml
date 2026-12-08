@@ -206,8 +206,9 @@ jobs:
           SEC_SIZE_DEC=$(( 10#$SEC_SIZE ))
           SEC_OFF_DEC=$(( 16#$SEC_OFF ))
 
-          CAVE_DEC=$(python3 - "$SEC_OFF_DEC" "$SEC_SIZE_DEC" "$SEC_ADDR_DEC" "$LEN" "$VA_DEC" <<'PY'
-          import sys
+          # Option 2: inspect caves in __TEXT,__text and find a zero cave of >= LEN in mapped segments
+          PLAN=$(python3 - "$SEC_OFF_DEC" "$SEC_SIZE_DEC" "$SEC_ADDR_DEC" "$LEN" "$VA_DEC" <<'PY'
+          import struct, sys
 
           foff, ssize, saddr, ln, va = [int(x) for x in sys.argv[1:]]
           sl = open("work/slice.bin", "rb").read()
@@ -215,33 +216,82 @@ jobs:
           if len(sec_bytes) != ssize:
               raise SystemExit("section truncated in slice.bin")
 
-          max_dist = 134217728
+          # Report top zero caves inside __TEXT,__text
+          caves = []
           run_start = None
           for idx in range(0, len(sec_bytes), 4):
-              word = sec_bytes[idx:idx + 4]
-              if word == b"\x00\x00\x00\x00":
+              if sec_bytes[idx:idx + 4] == b"\x00\x00\x00\x00":
                   if run_start is None:
                       run_start = idx
-                  if (idx + 4) - run_start >= ln:
-                      cand_addr = saddr + run_start
-                      if abs(cand_addr - va) < max_dist:
-                          print(cand_addr)
-                          sys.exit(0)
               else:
-                  run_start = None
+                  if run_start is not None:
+                      caves.append((idx - run_start, saddr + run_start))
+                      run_start = None
+          if run_start is not None:
+              caves.append((len(sec_bytes) - run_start, saddr + run_start))
+          caves.sort(reverse=True)
+          top_str = ", ".join(f"{sz}B@{hex(addr)}" for sz, addr in caves[:5])
+          print(f"top __text caves: {top_str or 'none'}", file=sys.stderr)
 
-          raise SystemExit("no suitable zero cave found")
+          max_dist = 134217728
+          # 1) Prefer a zero cave inside __TEXT,__text within +/- 128 MiB of VA
+          for sz, addr in sorted(caves, key=lambda x: x[1]):
+              if sz >= ln and abs(addr - va) < max_dist:
+                  print(f"DIRECT {addr}")
+                  sys.exit(0)
+
+          # 2) Otherwise search all 64-bit segment load commands for a zero cave >= ln
+          ncmds, = struct.unpack_from("<I", sl, 16)
+          off = 32
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<II", sl, off)
+              if cmd == 0x19:
+                  vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", sl, off + 24)
+                  seg_data = sl[fileoff:fileoff + filesize]
+                  r_start = None
+                  for idx in range(0, len(seg_data) - (len(seg_data) % 4), 4):
+                      if seg_data[idx:idx + 4] == b"\x00\x00\x00\x00":
+                          if r_start is None:
+                              r_start = idx
+                          if (idx + 4) - r_start >= ln:
+                              cand = vmaddr + r_start
+                              if cand + ln <= vmaddr + vmsize:
+                                  # Check if a 16-byte landing cave exists in __TEXT within +/- 128 MiB of VA
+                                  land = None
+                                  for lsz, laddr in sorted(caves, key=lambda x: x[1]):
+                                      if lsz >= 16 and abs(laddr - va) < max_dist:
+                                          land = laddr
+                                          break
+                                  if land is not None:
+                                      print(f"LANDING {land} {cand}")
+                                      sys.exit(0)
+                      else:
+                          r_start = None
+              off += cmdsize
+
+          raise SystemExit("no suitable cave found for option 2")
           PY
-          ) || die "no zero cave of ${LEN} bytes in range"
+          ) || die "option 2 cave search failed"
 
-          SLOT_DEC="$CAVE_DEC"
-          SLOT=$(printf '%x' "$SLOT_DEC")
-          echo "slot: 0x$SLOT  (cave size >= $LEN)"
-          [ "$SLOT_DEC" -ge "$SEC_ADDR_DEC" ] || die "slot below section start"
-          [ $(( SEC_ADDR_DEC + SEC_SIZE_DEC - SLOT_DEC )) -ge "$LEN" ] || die "section too small for stub"
-          DIST=$(( SLOT_DEC - VA_DEC ))
-          echo "branch distance: $DIST"
-          [ "$DIST" -ne 0 ] && [ "${DIST#-}" -lt 134217728 ] || die "branch out of range"
+          MODE=$(echo "$PLAN" | awk '{print $1}')
+          if [ "$MODE" = "DIRECT" ]; then
+              SLOT_DEC=$(echo "$PLAN" | awk '{print $2}')
+              SLOT=$(printf '%x' "$SLOT_DEC")
+              DIST=$(( SLOT_DEC - VA_DEC ))
+              echo "mode=DIRECT slot=0x$SLOT dist=$DIST"
+              [ "$DIST" -ne 0 ] && [ "${DIST#-}" -lt 134217728 ] || die "branch out of range"
+              echo "LAND_DEC=" > work/landing.txt
+          elif [ "$MODE" = "LANDING" ]; then
+              LAND_DEC=$(echo "$PLAN" | awk '{print $2}')
+              SLOT_DEC=$(echo "$PLAN" | awk '{print $3}')
+              SLOT=$(printf '%x' "$SLOT_DEC")
+              DIST=$(( LAND_DEC - VA_DEC ))
+              echo "mode=LANDING landing=0x$(printf '%x' "$LAND_DEC") slot=0x$SLOT dist=$DIST"
+              [ "$DIST" -ne 0 ] && [ "${DIST#-}" -lt 134217728 ] || die "landing branch out of range"
+              printf '%s %s\n' "$LAND_DEC" "$SLOT_DEC" > work/landing.txt
+          else
+              die "unexpected plan: $PLAN"
+          fi
 
           python3 - "$SEC_OFF" "$SEC_SIZE" "$SEC_ADDR" "$SLOT" "$LEN" <<'PY' || die "slot overlaps live code"
           import sys
@@ -401,6 +451,8 @@ jobs:
           import struct, sys
           fw, blob_path = sys.argv[1], sys.argv[2]
           va, slot = int(sys.argv[3], 16), int(sys.argv[4], 16)
+          land_file = sys.argv[5] if len(sys.argv) > 5 else ""
+
           blob = open(blob_path, "rb").read()
           raw = bytearray(open(fw, "rb").read())
           magic, = struct.unpack_from(">I", raw, 0)
@@ -441,8 +493,27 @@ jobs:
               raise SystemExit("stub write mismatch")
           print("slot after: ", sl[fo_slot:fo_slot + 16].hex())
 
-          disp = (slot - va) >> 2
-          branch = 0x14000000 | (disp & 0x3FFFFFF)
+          landing_used = False
+          if land_file:
+              parts = open(land_file).read().strip().split()
+              if parts and parts[0].isdigit():
+                  land_addr, dest_addr = int(parts[0]), int(parts[1])
+                  fo_land = foff_for(land_addr)
+                  # 16-byte landing stub:
+                  #   ldr x16, #8   (0x58000050)
+                  #   br  x16       (0xd61f0200)
+                  #   .quad dest_addr (8 bytes)
+                  land_blob = struct.pack("<IIQ", 0x58000050, 0xd61f0200, dest_addr)
+                  sl[fo_land:fo_land + 16] = land_blob
+                  disp = (land_addr - va) >> 2
+                  branch = 0x14000000 | (disp & 0x3FFFFFF)
+                  landing_used = True
+                  print(f"landing@{hex(fo_land)} -> stub@{hex(fo_slot)}")
+
+          if not landing_used:
+              disp = (slot - va) >> 2
+              branch = 0x14000000 | (disp & 0x3FFFFFF)
+
           print("branch before:", sl[fo_fn:fo_fn + 16].hex())
           struct.pack_into("<I", sl, fo_fn, branch)
           print("branch after: ", sl[fo_fn:fo_fn + 16].hex())
@@ -453,7 +524,7 @@ jobs:
           open(fw, "wb").write(raw)
           print(f"MATCH=ok stub@{hex(fo_slot)} branch@{hex(fo_fn)}")
           PY
-          python3 apply.py "$FW" work/stub.bin "$VA" "$SLOT" || die "apply failed"
+          python3 apply.py "$FW" work/stub.bin "$VA" "$SLOT" work/landing.txt || die "apply failed"
 
       - name: Verify in place
         run: |
