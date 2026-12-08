@@ -60,8 +60,28 @@ jobs:
           raise SystemExit("no plain arm64 slice")
           PY
           python3 slice.py "$FW" work/ng.bin
+          cat > window.py <<'PY'
+          import subprocess, re, sys
+          lo, hi = int(sys.argv[1], 16), int(sys.argv[2], 16)
+          out = subprocess.run(["llvm-objdump", "--macho", "--disassemble", sys.argv[3]],
+                               capture_output=True, text=True).stdout
+          lines = out.splitlines()
+          print(f"[objdump produced {len(lines)} lines]")
+          n = 0
+          for line in lines:
+              m = re.match(r"\s*([0-9a-fA-F]+):", line)
+              if m:
+                  a = int(m.group(1), 16)
+                  if lo <= a <= hi:
+                      print(line)
+                      n += 1
+          print(f"[{n} instructions in window {hex(lo)}..{hex(hi)}]")
+          if n == 0:
+              print("--- first 30 raw lines for format check ---")
+              print("\n".join(lines[:30]))
+          PY
           echo "===== ngp_request_player_access @ 0x64c30 ====="
-          llvm-objdump --macho --disassemble --start-address=0x64c30 --stop-address=0x64d00 work/ng.bin
+          python3 window.py 0x64c30 0x64d00 work/ng.bin
 
       - name: Managed declaration and call sites
         run: |
@@ -69,7 +89,7 @@ jobs:
           exec > >(tee -a work/report.txt) 2>&1
           D="work/dump/dump.cs"
           echo "===== extern declaration ====="
-          grep -n "ngp_request_player_access" "$D"
+          grep -n "ngp_request_player_access" "$D" | head -20
           echo "===== NGPiOSAccessApi ====="
           N=$(grep -n "class NGPiOSAccessApi" "$D" | head -1 | cut -d: -f1)
           echo "at $N"
@@ -84,8 +104,17 @@ jobs:
           [ -n "$P" ] && sed -n "$((P-5)),$((P+90))p" "$D"
           echo "===== RequestPlayerAccess call sites ====="
           grep -n "RequestPlayerAccess" "$D" | head -40
-          echo "===== tracker / membershipStatus refs ====="
-          grep -n "tracker\|MembershipStatus\|membershipStatus" "$D" | head -60
+          echo "===== tracker refs ====="
+          grep -n "tracker" "$D" | head -30
+          echo "===== MembershipStatus refs ====="
+          grep -n "MembershipStatus\|membershipStatus" "$D" | head -30
+
+      - name: Size
+        run: |
+          mkdir -p work
+          exec > >(tee -a work/report.txt) 2>&1
+          wc -l work/report.txt
+          du -h work/report.txt
 
       - name: Upload report
         if: always()
