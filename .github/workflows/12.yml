@@ -197,15 +197,20 @@ jobs:
           A=$(awk '$3=="main"{print $1}' work/syms1.txt)
           B=$(awk '$3=="post_end"{print $1}' work/syms1.txt)
           [ -n "$A" ] && [ -n "$B" ] || die "could not read symbols"
-          LEN=$(( 0x$B - 0x$A ))
+          LEN=$(( 16#$B - 16#$A ))
           echo "stub length: $LEN"
           [ "$LEN" -gt 0 ] || die "bad length $LEN"
 
-          SLOT=$(( (SEC_ADDR + SEC_SIZE - LEN) & ~3 ))
-          echo "slot: 0x$SLOT  (tail room: $(( SEC_ADDR + SEC_SIZE - SLOT )))"
-          [ "$SLOT" -ge "$SEC_ADDR" ] || die "slot below section start"
-          [ $(( SEC_ADDR + SEC_SIZE - SLOT )) -ge "$LEN" ] || die "section too small for stub"
-          DIST=$(( SLOT - VA ))
+          VA_DEC=$(( 16#$VA ))
+          SEC_ADDR_DEC=$(( 16#$SEC_ADDR ))
+          SEC_SIZE_DEC=$(( 10#$SEC_SIZE ))
+
+          SLOT_DEC=$(( (SEC_ADDR_DEC + SEC_SIZE_DEC - LEN) & ~3 ))
+          SLOT=$(printf '%x' "$SLOT_DEC")
+          echo "slot: 0x$SLOT  (tail room: $(( SEC_ADDR_DEC + SEC_SIZE_DEC - SLOT_DEC )))"
+          [ "$SLOT_DEC" -ge "$SEC_ADDR_DEC" ] || die "slot below section start"
+          [ $(( SEC_ADDR_DEC + SEC_SIZE_DEC - SLOT_DEC )) -ge "$LEN" ] || die "section too small for stub"
+          DIST=$(( SLOT_DEC - VA_DEC ))
           echo "branch distance: $DIST"
           [ "$DIST" -gt 0 ] && [ "$DIST" -lt 134217728 ] || die "branch out of range"
 
@@ -231,9 +236,9 @@ jobs:
           llvm-nm work/stub.o > work/syms.txt || die "llvm-nm failed"
           A2=$(awk '$3=="main"{print $1}' work/syms.txt)
           B2=$(awk '$3=="post_end"{print $1}' work/syms.txt)
-          LEN2=$(( 0x$B2 - 0x$A2 ))
+          LEN2=$(( 16#$B2 - 16#$A2 ))
           [ "$LEN2" = "$LEN" ] || die "length changed between passes ($LEN -> $LEN2)"
-          [ "0x$A2" = "0x$SLOT" ] || die "stub did not assemble at slot"
+          [ "$(( 16#$A2 ))" = "$SLOT_DEC" ] || die "stub did not assemble at slot"
 
           aarch64-linux-gnu-objcopy -O binary --only-section=.text work/stub.o work/stub.padded || die "objcopy failed"
           tail -c "$LEN" work/stub.padded > work/stub.bin || die "tail failed"
