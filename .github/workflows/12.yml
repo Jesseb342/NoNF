@@ -486,14 +486,14 @@ jobs:
 
           found = []
           for i, w in enumerate(words):
-              if (w & 0xFF00001F) == 0x90000000:
+              if (w & 0x9F000000) == 0x90000000:
                   pc = va + i * 4
                   rd = w & 0x1F
                   tgt_page = adrp_target(w, pc)
                   if i + 1 >= n:
                       bad(f"adrp@{hex(pc)} at end"); continue
                   nxt = words[i + 1]
-                  if (nxt & 0xFFFFFFE0) != 0x91000000 or (nxt & 0x1F) != rd:
+                  if (nxt & 0xFF800000) != 0x91000000 or (nxt & 0x1F) != rd:
                       bad(f"adrp@{hex(pc)} not followed by add x{rd}"); continue
                   resolved = tgt_page + ((nxt >> 10) & 0xFFF)
                   want = {va + pre_off, va + post_off}
@@ -569,14 +569,12 @@ jobs:
           base, length = 0, len(raw)
           if magic == 0xCAFEBABE:
               nfat, = struct.unpack_from(">I", raw, 4)
-              pick = None
               for i in range(nfat):
                   o = 8 + i * 20
                   ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
-                  if ct == 0x0100000C and (pick is None or cs < pick[1]):
-                      pick = (off, cs, sz)
-              assert pick, "no arm64 slice"
-              base, _, length = pick
+                  if ct == 0x0100000C:
+                      base, length = off, sz
+                      break
           sl = bytearray(raw[base:base + length])
           assert struct.unpack_from("<I", sl, 0)[0] == 0xFEEDFACF
 
