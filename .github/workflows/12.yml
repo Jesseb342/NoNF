@@ -128,12 +128,14 @@ jobs:
           base, length = 0, len(raw)
           if magic == 0xCAFEBABE:
               nfat, = struct.unpack_from(">I", raw, 4)
+              pick = None
               for i in range(nfat):
                   o = 8 + i * 20
                   ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
-                  if ct == 0x0100000C:
-                      base, length = off, sz
-                      break
+                  if ct == 0x0100000C and (pick is None or cs < pick[1]):
+                      pick = (off, cs, sz)
+              assert pick, "no arm64 slice"
+              base, _, length = pick
 
           sl = bytearray(raw[base:base + length])
           assert struct.unpack_from("<I", sl, 0)[0] == 0xFEEDFACF
@@ -407,7 +409,7 @@ jobs:
                       p_idx = parts.index("+")
                       if p_idx + 1 < len(parts):
                           tok = parts[p_idx + 1]
-                          addend = int(tok, 16) if not tok.startswith("0x") else int(tok, 16)
+                          addend = int(tok, 16)
                   target = addend
                   pc = slot_va + r_off
                   if r_type == "R_AARCH64_ADR_PREL_PG_HI21":
@@ -457,11 +459,13 @@ jobs:
           PRE = '{"tracker":'
           if PRE.encode() not in blob: bad("prefix missing")
           if POST.encode() not in blob: bad("postfix missing")
+          pre_off = blob.find(PRE.encode())
+          post_off = blob.find(POST.encode())
           post_nul_idx = blob.find(POST.encode() + b"\x00")
           if post_nul_idx < 0:
               bad("postfix + NUL missing")
-          else:
-              str_region = blob[:post_nul_idx + len(POST) + 1]
+          elif pre_off >= 0:
+              str_region = blob[pre_off : post_nul_idx + len(POST) + 1]
               if str_region.count(b"\x00") != 1:
                   bad(f"NUL count in string region != 1 ({str_region.count(b'\x00')})")
               if not str_region.endswith(b"\x00"):
@@ -478,8 +482,6 @@ jobs:
               if imm & (1 << 20): imm -= (1 << 21)
               return (pc & ~0xFFF) + (imm << 12)
 
-          pre_off = blob.find(PRE.encode())
-          post_off = blob.find(POST.encode())
           print(f"pre @+{hex(pre_off)} post @+{hex(post_off)} len {len(blob)}")
 
           found = []
@@ -495,7 +497,7 @@ jobs:
                       bad(f"adrp@{hex(pc)} not followed by add x{rd}"); continue
                   resolved = tgt_page + ((nxt >> 10) & 0xFFF)
                   want = {va + pre_off, va + post_off}
-                  print(f"  adrp/add@{hex(pc)} -> {hex(resolved)}")
+                  print(f"  adrp/add@{hex(pc)} -> {hex(resolved)} (want {[hex(x) for x in sorted(want)]})")
                   if resolved in want:
                       found.append(resolved)
                   else:
@@ -567,12 +569,14 @@ jobs:
           base, length = 0, len(raw)
           if magic == 0xCAFEBABE:
               nfat, = struct.unpack_from(">I", raw, 4)
+              pick = None
               for i in range(nfat):
                   o = 8 + i * 20
                   ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
-                  if ct == 0x0100000C:
-                      base, length = off, sz
-                      break
+                  if ct == 0x0100000C and (pick is None or cs < pick[1]):
+                      pick = (off, cs, sz)
+              assert pick, "no arm64 slice"
+              base, _, length = pick
           sl = bytearray(raw[base:base + length])
           assert struct.unpack_from("<I", sl, 0)[0] == 0xFEEDFACF
 
