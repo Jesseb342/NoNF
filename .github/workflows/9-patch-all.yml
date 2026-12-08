@@ -1,0 +1,214 @@
+name: 9 - Patch all
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Fetch the app from Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
+          cd work && unzip -o *.ipa
+
+      - name: Patch the membership getter (C# side)
+        run: |
+          set +o pipefail
+          {
+            echo "===== C# side: UnityFramework @ 0x2D829F0 ====="
+            BIN="work/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+            ls -lh "$BIN"
+            cat > patch_cs.py <<'PY'
+            import struct, sys
+            path = sys.argv[1]
+            rva = int(sys.argv[2], 16)
+            payload = bytes([0x60, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6])
+            d = bytearray(open(path, "rb").read())
+            magic, = struct.unpack_from("<I", d, 0)
+            assert magic == 0xFEEDFACF, f"not a 64-bit Mach-O: {hex(magic)}"
+            ncmds, = struct.unpack_from("<I", d, 16)
+            off, base, segs = 32, None, []
+            for _ in range(ncmds):
+                cmd, cmdsize = struct.unpack_from("<II", d, off)
+                if cmd == 0x19:
+                    segname = d[off + 8:off + 24].rstrip(b"\0").decode()
+                    vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", d, off + 24)
+                    segs.append((segname, vmaddr, vmsize, fileoff))
+                    if segname == "__TEXT":
+                        base = vmaddr
+                off += cmdsize
+            assert base is not None, "no __TEXT segment"
+            addr = base + rva
+            for segname, vmaddr, vmsize, fileoff in segs:
+                if vmaddr <= addr < vmaddr + vmsize:
+                    fo = fileoff + (addr - vmaddr)
+                    break
+            else:
+                raise SystemExit(f"address {hex(addr)} not in any segment")
+            print(f"imagebase={hex(base)} va={hex(addr)} file_offset={hex(fo)}")
+            print("before:", d[fo:fo + 16].hex())
+            d[fo:fo + 8] = payload
+            print("after: ", d[fo:fo + 16].hex())
+            open(path, "wb").write(d)
+            PY
+            python3 patch_cs.py "$BIN" 0x2D829F0
+            echo "RESULT_CS=ok"
+          } 2>&1 | tee -a work/report.txt
+          grep -q "RESULT_CS=ok" work/report.txt
+
+      - name: Tools
+        run: |
+          set +o pipefail
+          {
+            command -v llvm-nm || (sudo apt-get update -qq && sudo apt-get install -y llvm >/dev/null)
+            command -v llvm-nm
+          } 2>&1 | tee -a work/report.txt
+
+      - name: Stub the access request (native side)
+        run: |
+          set +o pipefail
+          {
+            echo
+            echo "===== native side: NetflixGames / ngp_request_player_access ====="
+            FW="work/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
+            ls -lh "$FW"
+            echo "--- every ngp_ export ---"
+            llvm-nm "$FW" 2>&1 | grep -i "ngp_" | sort -u
+            cat > stub.py <<'PY'
+            import subprocess, struct, sys, os
+
+            fw = sys.argv[1]
+            payload_json = b'{"tracker":0,"error":{"code":0,"message":""},"playerAccessInfo":{"playerID":"1","membershipStatus":3}}\0'
+
+            raw = bytearray(open(fw, "rb").read())
+            magic, = struct.unpack_from(">I", raw, 0)
+            base, length = 0, len(raw)
+            if magic == 0xCAFEBABE:
+                nfat, = struct.unpack_from(">I", raw, 4)
+                pick = None
+                for i in range(nfat):
+                    o = 8 + i * 20
+                    cputype, cpusubtype, offset, ssize, align = struct.unpack_from(">IIIII", raw, o)
+                    if cputype == 0x0100000C and (pick is None or cpusubtype < pick[1]):
+                        pick = (offset, cpusubtype, ssize)
+                assert pick, "no arm64 slice in fat binary"
+                base, _, length = pick
+                print(f"fat binary: arm64 slice at {hex(base)} len {length}")
+            else:
+                print("thin binary")
+
+            sl = bytearray(raw[base:base + length])
+            m, = struct.unpack_from("<I", sl, 0)
+            assert m == 0xFEEDFACF, hex(m)
+
+            tmp = fw + ".slice"
+            open(tmp, "wb").write(sl)
+            nm = subprocess.run(["llvm-nm", "-n", tmp], capture_output=True, text=True).stdout
+            syms = []
+            for line in nm.splitlines():
+                p = line.split()
+                if len(p) >= 3 and p[1] in ("T", "t"):
+                    try:
+                        syms.append((int(p[0], 16), p[2]))
+                    except ValueError:
+                        pass
+            syms.sort()
+            hits = [i for i, s in enumerate(syms) if s[1].endswith("ngp_request_player_access")]
+            assert hits, "symbol not found"
+            i = hits[0]
+            addr, name = syms[i]
+            size = syms[i + 1][0] - addr if i + 1 < len(syms) else 0x400
+            print(f"symbol {name}")
+            print(f"va={hex(addr)} size={size} next={syms[i+1][1] if i+1 < len(syms) else 'END'}")
+
+            ncmds, = struct.unpack_from("<I", sl, 16)
+            off, segs = 32, []
+            for _ in range(ncmds):
+                cmd, cmdsize = struct.unpack_from("<II", sl, off)
+                if cmd == 0x19:
+                    segname = sl[off + 8:off + 24].rstrip(b"\0").decode()
+                    vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", sl, off + 24)
+                    segs.append((segname, vmaddr, vmsize, fileoff))
+                off += cmdsize
+
+            for segname, vmaddr, vmsize, fileoff in segs:
+                if vmaddr <= addr < vmaddr + vmsize:
+                    fo = fileoff + (addr - vmaddr)
+                    print(f"segment={segname} file_offset={hex(fo)}")
+                    break
+            else:
+                raise SystemExit("symbol not in any segment")
+
+            need = 32 + len(payload_json)
+            print(f"need={need} available={size}")
+            if size < need:
+                raise SystemExit(f"NOT ENOUGH ROOM: need {need}, have {size}")
+
+            def adrp_add(ia, target):
+                imm = (((target & ~0xFFF) - (ia & ~0xFFF)) >> 12) & 0x1FFFFF
+                adrp = 0x90000000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7FFFF) << 5)
+                add = 0x91000000 | ((target & 0xFFF) << 10)
+                return adrp, add
+
+            adrp, add = adrp_add(addr + 12, addr + 32)
+            code  = struct.pack("<I", 0xA9BF7BFD)
+            code += struct.pack("<I", 0x910003FD)
+            code += struct.pack("<I", 0xAA0103E9)
+            code += struct.pack("<I", adrp)
+            code += struct.pack("<I", add)
+            code += struct.pack("<I", 0xD63F0120)
+            code += struct.pack("<I", 0xA8C17BFD)
+            code += struct.pack("<I", 0xD65F03C0)
+            assert len(code) == 32
+
+            print("before:", sl[fo:fo + 48].hex())
+            sl[fo:fo + 32] = code
+            sl[fo + 32:fo + 32 + len(payload_json)] = payload_json
+            print("after: ", sl[fo:fo + 48].hex())
+
+            raw[base:base + length] = sl
+            open(fw, "wb").write(raw)
+            os.remove(tmp)
+            print("RESULT_NATIVE=ok")
+            PY
+            python3 stub.py "$FW"
+          } 2>&1 | tee -a work/report.txt
+          grep -q "RESULT_NATIVE=ok" work/report.txt
+
+      - name: Repack
+        run: |
+          set +o pipefail
+          {
+            cd work && rm -f ../patched.ipa && zip -r -q ../patched.ipa Payload && cd ..
+            ls -lh patched.ipa
+            sha256sum patched.ipa
+            echo "RESULT_REPACK=ok"
+          } 2>&1 | tee -a work/report.txt
+          grep -q "RESULT_REPACK=ok" work/report.txt
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report
+          path: work/report.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload patched IPA
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: patched-ipa
+          path: patched.ipa
+          if-no-files-found: warn
+          retention-days: 7
