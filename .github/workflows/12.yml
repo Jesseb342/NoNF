@@ -29,7 +29,7 @@ jobs:
           command -v llvm-nm
           command -v llvm-readelf
 
-      - name: Resolve target symbol
+      - name: Resolve target and section bounds
         run: |
           mkdir -p work
           exec > >(tee -a work/report.txt) 2>&1
@@ -39,7 +39,7 @@ jobs:
           [ -f "$FW" ] || die "NetflixGames framework not found"
 
           cat > resolve.py <<'PY'
-          import subprocess, struct, sys, os
+          import subprocess, struct, sys
           fw = sys.argv[1]
           raw = open(fw, "rb").read()
           magic, = struct.unpack_from(">I", raw, 0)
@@ -58,9 +58,28 @@ jobs:
           else:
               print("thin")
 
-          open("work/slice.bin", "wb").write(raw[base:base + length])
-          m, = struct.unpack_from("<I", raw[base:base + length], 0)
+          sl = raw[base:base + length]
+          open("work/slice.bin", "wb").write(sl)
+          m, = struct.unpack_from("<I", sl, 0)
           assert m == 0xFEEDFACF, f"slice not 64-bit Mach-O: {hex(m)}"
+
+          ncmds, = struct.unpack_from("<I", sl, 16)
+          off, sec = 32, None
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<II", sl, off)
+              if cmd == 0x19:
+                  nsects, = struct.unpack_from("<I", sl, off + 64)
+                  so = off + 72
+                  for _ in range(nsects):
+                      sectname = sl[so:so + 16].rstrip(b"\0").decode(errors="replace")
+                      segname = sl[so + 16:so + 32].rstrip(b"\0").decode(errors="replace")
+                      addr, size, foff = struct.unpack_from("<QQI", sl, so + 32)
+                      if segname == "__TEXT" and sectname == "__text":
+                          sec = (addr, size, foff)
+                      so += 80
+              off += cmdsize
+          assert sec, "no __TEXT,__text section"
+          print(f"__text addr={hex(sec[0])} size={sec[1]} off={hex(sec[2])}")
 
           nm = subprocess.run(["llvm-nm", "-n", "work/slice.bin"], capture_output=True, text=True).stdout
           syms = []
@@ -72,94 +91,88 @@ jobs:
           syms.sort()
           hits = [i for i, s in enumerate(syms) if s[1].endswith("ngp_request_player_access")]
           if not hits:
-              print("--- all ngp_ symbols ---")
-              for a, nm2 in syms:
-                  if nm2.startswith("_ngp_") or "ngp_" in nm2: print(hex(a), nm2)
-              raise SystemExit("symbol ngp_request_player_access not found")
+              print("--- ngp_ symbols ---")
+              for a, n in syms:
+                  if "ngp_" in n: print(hex(a), n)
+              raise SystemExit("symbol not found")
           i = hits[0]
           addr, name = syms[i]
-          nxt = syms[i + 1][1] if i + 1 < len(syms) else "END"
           size = syms[i + 1][0] - addr if i + 1 < len(syms) else 0x400
-          print(f"symbol {name} va={hex(addr)} size={size} next={nxt}")
-          if size < 256:
-              raise SystemExit(f"symbol too small: {size} bytes")
-          open("work/target.txt", "w").write(f"{addr:x} {size}")
+          print(f"symbol {name} va={hex(addr)} size={size}")
+          if not (sec[0] <= addr < sec[0] + sec[1]):
+              raise SystemExit("symbol outside __text")
+          with open("work/target.txt", "w") as f:
+              f.write(f"{addr:x} {size} {sec[0]:x} {sec[1]} {sec[2]:x}\n")
           print("RESOLVE=ok")
           PY
           python3 resolve.py "$FW" || die "resolve failed"
           cat work/target.txt
 
-      - name: Build the trampoline at the real address
+      - name: Build the trampoline
         run: |
           mkdir -p work
           exec > >(tee -a work/report.txt) 2>&1
           die() { echo "FAIL: $*"; exit 1; }
 
-          [ -s work/target.txt ] || die "work/target.txt missing or empty - did Resolve succeed?"
-          read -r VA SIZE < work/target.txt
-          [ -n "$VA" ]   || die "VA empty"
-          [ -n "$SIZE" ] || die "SIZE empty"
-          echo "target va=0x$VA size=$SIZE"
-          [ "$SIZE" -gt 256 ] || die "symbol gap too small ($SIZE)"
+          [ -s work/target.txt ] || die "work/target.txt missing - did Resolve succeed?"
+          read -r VA SIZE SEC_ADDR SEC_SIZE SEC_OFF < work/target.txt
+          echo "func=0x$VA __text=0x$SEC_ADDR+$SEC_SIZE"
 
           cat > stub.S <<'ASM'
                   .text
                   . = TARGET
                   .balign 4
           main:
-                  sub     sp, sp, #0x120
-                  stp     x29, x30, [sp, #0x100]
-                  stp     x19, x20, [sp, #0x110]
+                  sub     sp, sp, #0xa0
+                  stp     x29, x30, [sp, #0x90]
                   mov     x29, sp
-                  mov     x19, x1
-                  mov     w23, w0
-                  mov     x20, sp
-                  add     x24, sp, #0x80
-                  mov     x25, #0
-                  cbz     w23, one
+                  mov     x14, x1
+                  mov     w17, w0
+                  mov     x16, sp
+                  add     x15, sp, #0x80
+                  mov     x13, #0
+                  cbz     w17, one
           dig:
                   mov     w9, #10
-                  udiv    w10, w23, w9
-                  msub    w11, w10, w9, w23
+                  udiv    w10, w17, w9
+                  msub    w11, w10, w9, w17
                   add     w11, w11, #48
-                  strb    w11, [x24, x25]
-                  add     x25, x25, #1
-                  mov     w23, w10
-                  cbnz    w23, dig
+                  strb    w11, [x15, x13]
+                  add     x13, x13, #1
+                  mov     w17, w10
+                  cbnz    w17, dig
                   b       rev
           one:
                   mov     w11, #48
-                  strb    w11, [x24]
-                  mov     x25, #1
+                  strb    w11, [x15]
+                  mov     x13, #1
           rev:
-                  mov     x0, x20
-                  adrp    x1, pre
-                  add     x1, x1, :lo12:pre
+                  adrp    x12, pre
+                  add     x12, x12, :lo12:pre
+                  mov     x0, x16
                   mov     x2, #11
                   bl      copy
-                  mov     x3, x25
-                  sub     x3, x3, #1
-          rev_loop:
-                  ldrb    w4, [x24, x3]
-                  strb    w4, [x0], #1
-                  subs    x3, x3, #1
-                  b.pl    rev_loop
-                  adrp    x1, post
-                  add     x1, x1, :lo12:post
+                  sub     x13, x13, #1
+          rloop:
+                  ldrb    w11, [x15, x13]
+                  strb    w11, [x0], #1
+                  subs    x13, x13, #1
+                  b.pl    rloop
+                  adrp    x12, post
+                  add     x12, x12, :lo12:post
                   mov     x2, #91
                   bl      copy
-                  mov     x0, x20
-                  mov     x1, x19
-                  blr     x19
-                  ldp     x19, x20, [sp, #0x110]
-                  ldp     x29, x30, [sp, #0x100]
-                  add     sp, sp, #0x120
+                  mov     x0, x16
+                  mov     x1, x14
+                  blr     x14
+                  ldp     x29, x30, [sp, #0x90]
+                  add     sp, sp, #0xa0
                   ret
           copy:
                   mov     x3, #0
           1:
                   cbz     x2, 2f
-                  ldrb    w4, [x1, x3]
+                  ldrb    w4, [x12, x3]
                   strb    w4, [x0, x3]
                   add     x3, x3, #1
                   sub     x2, x2, #1
@@ -179,25 +192,57 @@ jobs:
                   .endif
           ASM
 
-          aarch64-linux-gnu-as --defsym TARGET=0x$VA stub.S -o work/stub.o || die "assembly failed"
-
-          llvm-nm work/stub.o > work/syms.txt || die "llvm-nm failed"
-          START=$(awk '$3=="main"{print $1}' work/syms.txt)
-          END=$(awk '$3=="post_end"{print $1}' work/syms.txt)
-          echo "main=0x$START post_end=0x$END"
-          [ -n "$START" ] && [ -n "$END" ] || die "could not read main/post_end from symbol table"
-          LEN=$(( 0x$END - 0x$START ))
+          aarch64-linux-gnu-as --defsym TARGET=0x0 stub.S -o work/pass1.o || die "pass1 assembly failed"
+          llvm-nm work/pass1.o > work/syms1.txt || die "llvm-nm failed"
+          A=$(awk '$3=="main"{print $1}' work/syms1.txt)
+          B=$(awk '$3=="post_end"{print $1}' work/syms1.txt)
+          [ -n "$A" ] && [ -n "$B" ] || die "could not read symbols"
+          LEN=$(( 0x$B - 0x$A ))
           echo "stub length: $LEN"
-          [ "$LEN" -gt 0 ] || die "computed length $LEN"
+          [ "$LEN" -gt 0 ] || die "bad length $LEN"
+
+          SLOT=$(( (SEC_ADDR + SEC_SIZE - LEN) & ~3 ))
+          echo "slot: 0x$SLOT  (tail room: $(( SEC_ADDR + SEC_SIZE - SLOT )))"
+          [ "$SLOT" -ge "$SEC_ADDR" ] || die "slot below section start"
+          [ $(( SEC_ADDR + SEC_SIZE - SLOT )) -ge "$LEN" ] || die "section too small for stub"
+          DIST=$(( SLOT - VA ))
+          echo "branch distance: $DIST"
+          [ "$DIST" -gt 0 ] && [ "$DIST" -lt 134217728 ] || die "branch out of range"
+
+          python3 - "$SEC_OFF" "$SEC_SIZE" "$SEC_ADDR" "$SLOT" "$LEN" <<'PY' || die "slot overlaps live code"
+          import sys
+          foff, ssize, saddr, slot, ln = (int(x, 16) if i != 1 and i != 4 else int(x)
+                                          for i, x in enumerate(sys.argv[1:]))
+          sl = open("work/slice.bin", "rb").read()
+          start = foff + (slot - saddr)
+          chunk = sl[start:start + ln]
+          print(f"slot file offset: {hex(start)}")
+          print("first 16 at slot:", chunk[:16].hex())
+          if len(chunk) != ln:
+              print("FAIL: slot past end of file"); sys.exit(1)
+          if any(chunk):
+              nz = [i for i, b in enumerate(chunk) if b]
+              print(f"FAIL: {len(nz)} non-zero bytes in slot, first at +{hex(nz[0])}")
+              sys.exit(1)
+          print("slot is zero padding: ok")
+          PY
+
+          aarch64-linux-gnu-as --defsym TARGET=0x$SLOT stub.S -o work/stub.o || die "final assembly failed"
+          llvm-nm work/stub.o > work/syms.txt || die "llvm-nm failed"
+          A2=$(awk '$3=="main"{print $1}' work/syms.txt)
+          B2=$(awk '$3=="post_end"{print $1}' work/syms.txt)
+          LEN2=$(( 0x$B2 - 0x$A2 ))
+          [ "$LEN2" = "$LEN" ] || die "length changed between passes ($LEN -> $LEN2)"
+          [ "0x$A2" = "0x$SLOT" ] || die "stub did not assemble at slot"
 
           aarch64-linux-gnu-objcopy -O binary --only-section=.text work/stub.o work/stub.padded || die "objcopy failed"
-          echo "padded size: $(stat -c%s work/stub.padded)"
           tail -c "$LEN" work/stub.padded > work/stub.bin || die "tail failed"
           [ "$(stat -c%s work/stub.bin)" = "$LEN" ] || die "blob size mismatch"
 
           HDR=$(od -An -tx1 -N4 work/stub.bin | tr -d ' \n')
           echo "first word: $HDR"
-          [ "$HDR" = "ff8304d1" ] || die "prologue mismatch: got $HDR want ff8304d1 (sub sp,sp,#0x120)"
+          [ "$HDR" = "ff4300d1" ] || die "prologue mismatch: got $HDR want ff4300d1 (sub sp,sp,#0xa0)"
+          echo "SLOT=$SLOT" >> "$GITHUB_ENV"
           echo "RESULT_BUILD=ok bytes=$LEN"
           llvm-objdump -d work/stub.o | sed -n '1,80p' || true
 
@@ -207,7 +252,7 @@ jobs:
           exec > >(tee -a work/report.txt) 2>&1
           die() { echo "FAIL: $*"; exit 1; }
 
-          read -r VA SIZE < work/target.txt
+          read -r VA SIZE SEC_ADDR SEC_SIZE SEC_OFF < work/target.txt
           llvm-readelf -r work/stub.o | grep -E "R_AARCH64" > work/relocs.txt || true
           echo "relocations: $(wc -l < work/relocs.txt)"
 
@@ -257,9 +302,8 @@ jobs:
                   if resolved in want:
                       found.append(resolved)
                   else:
-                      bad(f"adrp/add@{hex(pc)} resolves {hex(resolved)}, want {[hex(x) for x in want]}")
-          if len(found) != 2:
-              bad(f"resolved {len(found)}/2 data refs")
+                      bad(f"adrp/add@{hex(pc)} -> {hex(resolved)}, want {[hex(x) for x in want]}")
+          if len(found) != 2: bad(f"resolved {len(found)}/2 data refs")
 
           for i, w in enumerate(words):
               if (w & 0xFC000000) == 0x14000000:
@@ -267,7 +311,7 @@ jobs:
                   if o & 0x2000000: o -= 0x4000000
                   t = i * 4 + o * 4
                   if not (0 <= t < len(blob)): bad(f"b@{hex(va+i*4)} -> +{t} out of blob")
-                  elif t % 4: bad(f"b@{hex(va+i*4)} -> unaligned +{t}")
+                  elif t % 4: bad(f"b@{hex(va+i*4)} unaligned +{t}")
               if (w & 0xFF000010) == 0x54000000:
                   o = (w >> 5) & 0x7FFFF
                   if o & 0x40000: o -= 0x80000
@@ -297,10 +341,9 @@ jobs:
                   bad(f"tracker {t}: invalid JSON ({e})"); continue
               if o["tracker"] != t: bad(f"tracker {t} round-trips to {o['tracker']}")
               if o["playerAccessInfo"]["membershipStatus"] != 3: bad("membershipStatus != 3")
-              if len(s) + 1 > 0x80: bad(f"tracker {t}: {len(s)+1} bytes overruns buffer")
+              if len(s) + 1 > 0x80: bad(f"tracker {t}: {len(s)+1} overruns buffer")
           print("sample:", build(42))
 
-          if len(blob) + 8 > size: bad(f"no room: need {len(blob)+8}, have {size}")
           rel = open("work/relocs.txt").read().strip()
           if rel: bad(f"unresolved relocations:\n{rel}")
 
@@ -310,20 +353,20 @@ jobs:
               sys.exit(1)
           print("\n=== STATIC VERIFICATION PASSED ===")
           PY
-          python3 check.py "$VA" "$SIZE" || die "static verification failed"
+          python3 check.py "$SLOT" "$SEC_SIZE" || die "static verification failed"
 
-      - name: Apply the trampoline
+      - name: Apply the patch
         run: |
           exec > >(tee -a work/report.txt) 2>&1
           die() { echo "FAIL: $*"; exit 1; }
 
           FW="work/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
-          read -r VA SIZE < work/target.txt
+          read -r VA SIZE SEC_ADDR SEC_SIZE SEC_OFF < work/target.txt
 
           cat > apply.py <<'PY'
           import struct, sys
           fw, blob_path = sys.argv[1], sys.argv[2]
-          va = int(sys.argv[3], 16)
+          va, slot = int(sys.argv[3], 16), int(sys.argv[4], 16)
           blob = open(blob_path, "rb").read()
           raw = bytearray(open(fw, "rb").read())
           magic, = struct.unpack_from(">I", raw, 0)
@@ -338,6 +381,7 @@ jobs:
                       break
           sl = bytearray(raw[base:base + length])
           assert struct.unpack_from("<I", sl, 0)[0] == 0xFEEDFACF
+
           ncmds, = struct.unpack_from("<I", sl, 16)
           off, segs = 32, []
           for _ in range(ncmds):
@@ -347,31 +391,47 @@ jobs:
                   vmaddr, vmsize, fileoff, fs = struct.unpack_from("<QQQQ", sl, off + 24)
                   segs.append((seg, vmaddr, vmsize, fileoff))
               off += cmdsize
-          for seg, vmaddr, vmsize, fileoff in segs:
-              if vmaddr <= va < vmaddr + vmsize:
-                  fo = fileoff + (va - vmaddr)
-                  print(f"segment={seg} offset={hex(fo)}")
-                  break
-          else:
-              raise SystemExit("address not mapped")
-          print("before:", sl[fo:fo + 32].hex())
-          sl[fo:fo + len(blob)] = blob
-          if bytes(sl[fo:fo + len(blob)]) != blob:
-              raise SystemExit("write mismatch")
-          print("after: ", sl[fo:fo + 32].hex())
-          print("MATCH=ok")
+
+          def foff_for(addr):
+              for seg, vmaddr, vmsize, fileoff in segs:
+                  if vmaddr <= addr < vmaddr + vmsize:
+                      return fileoff + (addr - vmaddr)
+              raise SystemExit(f"{hex(addr)} not mapped")
+
+          fo_slot = foff_for(slot)
+          fo_fn = foff_for(va)
+
+          print("slot before:", sl[fo_slot:fo_slot + 16].hex())
+          sl[fo_slot:fo_slot + len(blob)] = blob
+          if bytes(sl[fo_slot:fo_slot + len(blob)]) != blob:
+              raise SystemExit("stub write mismatch")
+          print("slot after: ", sl[fo_slot:fo_slot + 16].hex())
+
+          disp = (slot - va) >> 2
+          branch = 0x14000000 | (disp & 0x3FFFFFF)
+          print("branch before:", sl[fo_fn:fo_fn + 16].hex())
+          struct.pack_into("<I", sl, fo_fn, branch)
+          print("branch after: ", sl[fo_fn:fo_fn + 16].hex())
+          if struct.unpack_from("<I", sl, fo_fn)[0] != branch:
+              raise SystemExit("branch write mismatch")
+
           raw[base:base + length] = sl
           open(fw, "wb").write(raw)
+          print(f"MATCH=ok stub@{hex(fo_slot)} branch@{hex(fo_fn)}")
           PY
-          python3 apply.py "$FW" work/stub.bin "$VA" || die "apply failed"
+          python3 apply.py "$FW" work/stub.bin "$VA" "$SLOT" || die "apply failed"
 
       - name: Verify in place
         run: |
           exec > >(tee -a work/report.txt) 2>&1
           FW="work/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
+          echo "--- function entry (expect a single b) ---"
           llvm-objdump --macho --disassemble "$FW" 2>/dev/null \
-            | grep -A 60 "<_ngp_request_player_access>:" | head -64 || true
-          echo "--- expect: sub sp / udiv / msub / strb / blr / ret ---"
+            | grep -A 4 "<_ngp_request_player_access>:" | head -6 || true
+          echo "--- stub body at slot 0x$SLOT ---"
+          llvm-objdump --macho --disassemble "$FW" 2>/dev/null \
+            | grep -A 60 "0*$SLOT:" | head -64 || true
+          echo "--- expect: b at entry; sub sp / udiv / msub / strb / blr / ret at slot ---"
 
       - name: Repack
         run: |
@@ -389,6 +449,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: patched-ipa
+          name: patched.ipa
           path: patched.ipa
           retention-days: 7
