@@ -1,0 +1,97 @@
+name: 10 - Read the access ABI
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Fetch the app from Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
+          cd work && unzip -o *.ipa
+
+      - name: Pull the dump
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work/dump
+          RUN=$(gh run list --repo "${{ github.repository }}" --workflow 2-look.yml --status success --limit 1 --json databaseId -q '.[0].databaseId')
+          echo "run=$RUN"
+          gh run download "$RUN" --repo "${{ github.repository }}" --name deeper --dir work/dump
+
+      - name: Tools
+        run: |
+          mkdir -p work
+          exec > >(tee -a work/report.txt) 2>&1
+          command -v llvm-objdump || (sudo apt-get update -qq && sudo apt-get install -y llvm >/dev/null)
+          command -v llvm-objdump
+
+      - name: Disassemble the real function
+        run: |
+          mkdir -p work
+          exec > >(tee -a work/report.txt) 2>&1
+          FW="work/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
+          cat > slice.py <<'PY'
+          import struct, sys
+          raw = open(sys.argv[1], "rb").read()
+          magic, = struct.unpack_from(">I", raw, 0)
+          if magic != 0xCAFEBABE:
+              open(sys.argv[2], "wb").write(raw)
+              print("thin binary")
+              sys.exit()
+          nfat, = struct.unpack_from(">I", raw, 4)
+          for i in range(nfat):
+              o = 8 + i * 20
+              cputype, cpusubtype, offset, size, align = struct.unpack_from(">IIIII", raw, o)
+              if cputype == 0x0100000C and cpusubtype == 0:
+                  open(sys.argv[2], "wb").write(raw[offset:offset + size])
+                  print(f"arm64 slice at {hex(offset)} len {size}")
+                  sys.exit()
+          raise SystemExit("no plain arm64 slice")
+          PY
+          python3 slice.py "$FW" work/ng.bin
+          echo "===== ngp_request_player_access @ 0x64c30 ====="
+          llvm-objdump --macho --disassemble --start-address=0x64c30 --stop-address=0x64d00 work/ng.bin
+
+      - name: Managed declaration and call sites
+        run: |
+          mkdir -p work
+          exec > >(tee -a work/report.txt) 2>&1
+          D="work/dump/dump.cs"
+          echo "===== extern declaration ====="
+          grep -n "ngp_request_player_access" "$D"
+          echo "===== NGPiOSAccessApi ====="
+          N=$(grep -n "class NGPiOSAccessApi" "$D" | head -1 | cut -d: -f1)
+          echo "at $N"
+          [ -n "$N" ] && sed -n "$((N-5)),$((N+120))p" "$D"
+          echo "===== PlayerAccessInfoCallback ====="
+          C=$(grep -n "PlayerAccessInfoCallback" "$D" | head -1 | cut -d: -f1)
+          echo "at $C"
+          [ -n "$C" ] && sed -n "$((C-20)),$((C+40))p" "$D"
+          echo "===== PlayerAccessInfo fields ====="
+          P=$(grep -n "class PlayerAccessInfo" "$D" | head -1 | cut -d: -f1)
+          echo "at $P"
+          [ -n "$P" ] && sed -n "$((P-5)),$((P+90))p" "$D"
+          echo "===== RequestPlayerAccess call sites ====="
+          grep -n "RequestPlayerAccess" "$D" | head -40
+          echo "===== tracker / membershipStatus refs ====="
+          grep -n "tracker\|MembershipStatus\|membershipStatus" "$D" | head -60
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report
+          path: work/report.txt
+          if-no-files-found: warn
+          retention-days: 7
