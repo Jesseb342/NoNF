@@ -177,10 +177,8 @@ jobs:
           page_sz = 0x4000
           max_dist = 0x8000000  # 128 MiB
 
-          # Candidate 1: +64 MiB ahead of VA (well within +/- 128 MiB branch range)
           cand = align_up(va + 0x4000000, page_sz)
           if overlaps_any(cand, cand + page_sz) or abs(cand - va) >= max_dist:
-              # Candidate 2: right after highest segment end if within +/- 128 MiB
               highest_end = max((vm + vsz for _, vm, vsz, _, _ in segs), default=align_up(va + page_sz, page_sz))
               cand2 = align_up(highest_end, page_sz)
               if not overlaps_any(cand2, cand2 + page_sz) and abs(cand2 - va) < max_dist:
@@ -189,7 +187,6 @@ jobs:
                   raise SystemExit("could not place new segment within +/- 128 MiB without overlap")
 
           insert_foff = len(sl)
-          # Shift LC_CODE_SIGNATURE (0x1D) dataoff if it sits at or after insert_foff
           off = 32
           for _ in range(ncmds):
               cmd, cmdsize = struct.unpack_from("<II", sl, off)
@@ -208,17 +205,14 @@ jobs:
               page_sz,
               insert_foff,
               page_sz,
-              7,  # VM_PROT_ALL
-              5,  # VM_PROT_READ | VM_PROT_EXECUTE
+              7,
+              5,
               0,
               0,
           )
 
-          # Insert 72-byte load command at cmd_end, shifting any bytes between cmd_end and insert_foff
           sl[cmd_end:cmd_end] = seg_cmd
-          # Append zero-filled page at the end of the slice
           sl.extend(b"\x00" * page_sz)
-
           struct.pack_into("<II", sl, 16, ncmds + 1, sizeofcmds + new_cmdsize)
 
           open("work/slice.bin", "wb").write(sl)
@@ -385,7 +379,7 @@ jobs:
 
           HDR=$(od -An -tx1 -N4 work/stub.bin | tr -d ' \n')
           echo "first word: $HDR"
-          [ "$HDR" = "ff4300d1" ] || die "prologue mismatch: got $HDR want ff4300d1 (sub sp,sp,#0xa0)"
+          [ "$HDR" = "ff8302d1" ] || die "prologue mismatch: got $HDR want ff8302d1 (sub sp,sp,#0xa0)"
           echo "SLOT=$SLOT" >> "$GITHUB_ENV"
           echo "RESULT_BUILD=ok bytes=$LEN"
           llvm-objdump -d work/stub.o | sed -n '1,80p' || true
