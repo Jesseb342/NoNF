@@ -72,146 +72,28 @@ jobs:
           .text
           . = 0x64c30
           main:
-          	sub	sp, sp, #0x120
-          	stp	x29, x30, [sp, #0x100]
-          	stp	x19, x20, [sp, #0x110]
-          	mov	x29, sp
-          	mov	x19, x1
-          	mov	x20, sp
-          	mov	w23, w0
-          	adrp	x21, pre
-          	add	x21, x21, :lo12:pre
-          	mov	x22, #68
-          	bl	copy
-          	add	x24, sp, #0x80
-          	mov	w25, #0
-          	cbz	w23, zero
+            sub	sp, sp, #0x120
+            stp	x29, x30, [sp, #0x100]
+            stp	x19, x20, [sp, #0x110]
+            mov	x29, sp
+            mov	x19, x1
+            mov	x20, sp
+            mov	w23, w0
+            adrp	x21, pre
+            add	x21, x21, :lo12:pre
+            mov	x22, #68
+            bl	copy
+            add	x24, sp, #0x80
+            mov	w25, #0
+            cbz	w23, zero
           dig:
-          	mov	w9, #10
-          	udiv	w10, w23, w9
-          	msub	w11, w10, w9, w23
-          	add	w11, w11, #0x30
-          	strb	w11, [x24, w25]
-          	add	w25, w25, #1
-          	mov	w23, w10
-          	cbnz	w23, dig
-          rev:
-          	sub	w25, w25, #1
-          	ldrb	w9, [x24, w25]
-          	strb	w9, [x20], #1
-          	cbnz	w25, rev
-          	b	after
-          zero:
-          	mov	w9, #0x30
-          	strb	w9, [x20], #1
-          after:
-          	adrp	x21, suf
-          	add	x21, x21, :lo12:suf
-          	mov	x22, #33
-          	bl	copy
-          	strb	wzr, [x20]
-          	mov	x0, sp
-          	blr	x19
-          	ldp	x19, x20, [sp, #0x110]
-          	ldp	x29, x30, [sp, #0x100]
-          	add	sp, sp, #0x120
-          	ret
-          copy:
-          	ldrb	w9, [x21], #1
-          	strb	w9, [x20], #1
-          	subs	x22, x22, #1
-          	b.ne	copy
-          	ret
-          pre:
-          	.ascii	"{\"playerAccessInfo\":{\"playerID\":\"1\",\"membershipStatus\":3},\"tracker\":"
-          suf:
-          	.ascii	",\"errorCode\":0,\"errorMessage\":\"\"}"
-          	.byte	0
+            mov	w9, #10
+            udiv	w10, w23, w9
+            msub	w11, w10, w9, w23
+            add	w11
           ASM
-          aarch64-linux-gnu-as -o stub.o stub.S
-          aarch64-linux-gnu-objcopy -O binary -j .text stub.o stub.bin
-          SZ=$(stat -c%s stub.bin)
-          echo "assembled $SZ bytes (limit 768, must stay under 0x300)"
-          [ "$SZ" -le 736 ] || { echo "TOO BIG"; exit 1; }
-
-          cat > apply.py <<'PY'
-          import struct, sys
-          fw, blob_path = sys.argv[1], sys.argv[2]
-          blob = open(blob_path, "rb").read()
-          raw = bytearray(open(fw, "rb").read())
-          magic, = struct.unpack_from(">I", raw, 0)
-          base = 0
-          if magic == 0xCAFEBABE:
-              nfat, = struct.unpack_from(">I", raw, 4)
-              for i in range(nfat):
-                  o = 8 + i * 20
-                  ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
-                  if ct == 0x0100000C and cs == 0:
-                      base = off; break
-          sl = bytearray(raw[base:])
-          ncmds, = struct.unpack_from("<I", sl, 16)
-          off, segs = 32, []
-          for _ in range(ncmds):
-              cmd, cmdsize = struct.unpack_from("<II", sl, off)
-              if cmd == 0x19:
-                  seg = sl[off + 8:off + 24].rstrip(b"\0").decode()
-                  vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", sl, off + 24)
-                  segs.append((seg, vmaddr, vmsize, fileoff))
-              off += cmdsize
-          addr = 0x64c30
-          for seg, vmaddr, vmsize, fileoff in segs:
-              if vmaddr <= addr < vmaddr + vmsize:
-                  fo = fileoff + (addr - vmaddr); break
-          else:
-              raise SystemExit("addr not mapped")
-          print(f"writing {len(blob)} bytes at {hex(fo)}")
-          print("before:", sl[fo:fo+32].hex())
-          sl[fo:fo + len(blob)] = blob
-          print("after: ", sl[fo:fo+32].hex())
-          raw[base:] = sl
-          open(fw, "wb").write(raw)
-          PY
-          python3 apply.py "$FW" stub.bin
-
-          cat > slice.py <<'PY'
-          import struct, sys
-          raw = open(sys.argv[1], "rb").read()
-          m, = struct.unpack_from(">I", raw, 0)
-          if m == 0xCAFEBABE:
-              n, = struct.unpack_from(">I", raw, 4)
-              for i in range(n):
-                  o = 8 + i * 20
-                  ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
-                  if ct == 0x0100000C and cs == 0:
-                      raw = raw[off:off + sz]; break
-          open(sys.argv[2], "wb").write(raw)
-          PY
-          python3 slice.py "$FW" work/ng.bin
-          echo "===== verify ====="
-          llvm-objdump --macho --disassemble work/ng.bin | awk -v lo=6589488 -v hi=6589808 '{a=$1; sub(":","",a); if (a ~ /^[0-9a-f]+$/) {n=strtonum("0x" a); if (n>=lo && n<=hi) print}}' | head -60
-
-      - name: Repack
-        run: |
-          mkdir -p work
-          exec > >(tee -a work/report.txt) 2>&1
-          cd work && rm -f ../patched.ipa && zip -r -q ../patched.ipa Payload && cd ..
-          ls -lh patched.ipa
-          sha256sum patched.ipa
-
-      - name: Upload report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: report
-          path: work/report.txt
-          if-no-files-found: warn
-          retention-days: 7
-
-      - name: Upload patched IPA
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: patched-ipa
-          path: patched.ipa
-          if-no-files-found: warn
-          retention-days: 7
+          aarch64-linux-gnu-as stub.S -o work/stub.o
+          llvm-objdump -s work/stub.o | grep -A 10 "main:"
+          llvm-objdump -s work/stub.o | grep -A 10 "copy:"
+          llvm-objdump -s work/stub.o | grep -A 10 "zero:"
+          llvm-objdump -s work/stub.o | grep -A 10 "dig:"
