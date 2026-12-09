@@ -108,70 +108,28 @@ jobs:
           python3 resolve.py "$FW" || die "resolve failed"
           cat work/target.txt
 
-      - name: Scan indirect references to target
+      - name: Inspect NGP access and membership symbols
         run: |
           mkdir -p work
           exec > >(tee -a work/report.txt) 2>&1
           die() { echo "FAIL: $*"; exit 1; }
 
-          FW="work/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
-          read -r VA SIZE SEC_ADDR SEC_SIZE SEC_OFF < work/target.txt
+          cat > inspect_syms.py <<'PY'
+          import subprocess, re
 
-          cat > scan_refs.py <<'PY'
-          import struct, sys
-
-          va_hex, sec_addr_hex, sec_size_dec, sec_off_hex = (
-              sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4], 16)
-          )
-          va = int(va_hex, 16)
-          sec_addr = int(sec_addr_hex, 16)
-          sl = open("work/slice.bin", "rb").read()
-          assert struct.unpack_from("<I", sl, 0)[0] == 0xFEEDFACF
-
-          ncmds, = struct.unpack_from("<I", sl, 16)
-          off, segs = 32, []
-          for _ in range(ncmds):
-              cmd, cmdsize = struct.unpack_from("<II", sl, off)
-              if cmd == 0x19:
-                  seg = sl[off + 8:off + 24].rstrip(b"\0").decode(errors="replace")
-                  vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", sl, off + 24)
-                  segs.append((seg, vmaddr, vmsize, fileoff, filesize))
-              off += cmdsize
-
-          def adrp_target(w, pc):
-              imm = (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)
-              if imm & (1 << 20):
-                  imm -= (1 << 21)
-              return (pc & ~0xFFF) + (imm << 12)
-
-          adrp_refs = []
-          for o in range(sec_off_hex, sec_off_hex + sec_size_dec - 4, 4):
-              w1, w2 = struct.unpack_from("<II", sl, o)
-              if (w1 & 0x9F000000) == 0x90000000 and (w2 & 0xFF800000) == 0x91000000:
-                  rd1 = w1 & 0x1F
-                  rd2 = w2 & 0x1F
-                  rn2 = (w2 >> 5) & 0x1F
-                  if rd1 == rn2:
-                      pc = sec_addr + (o - sec_off_hex)
-                      tgt = adrp_target(w1, pc) + ((w2 >> 10) & 0xFFF)
-                      if tgt == va:
-                          adrp_refs.append((hex(pc), f"x{rd2}"))
-
-          ptr_refs = []
-          for seg, vmaddr, vmsize, fileoff, filesize in segs:
-              if seg == "__TEXT":
-                  continue
-              end_fo = min(fileoff + filesize, len(sl))
-              for o in range(fileoff, end_fo - 7, 8):
-                  val, = struct.unpack_from("<Q", sl, o)
-                  if val == va:
-                      ptr_refs.append((seg, hex(vmaddr + (o - fileoff))))
-
-          print("adrp+add refs:", adrp_refs[:15], "total:", len(adrp_refs))
-          print("ptr refs:", ptr_refs[:15], "total:", len(ptr_refs))
-          print("SCAN_REFS=ok")
+          nm = subprocess.run(["llvm-nm", "-n", "work/slice.bin"], capture_output=True, text=True).stdout
+          pat = re.compile(r"(ngp_|playerAccess|membership|login|auth|session|entitlement)", re.IGNORECASE)
+          matches = []
+          for line in nm.splitlines():
+              p = line.split(None, 2)
+              if len(p) == 3 and pat.search(p[2]):
+                  matches.append(f"{p[0]} {p[1]} {p[2]}")
+          print(f"matched symbols: {len(matches)}")
+          for row in matches[:60]:
+              print(row)
+          print("INSPECT_SYMS=ok")
           PY
-          python3 scan_refs.py "$VA" "$SEC_ADDR" "$SEC_SIZE" "$SEC_OFF" || die "scan_refs failed"
+          python3 inspect_syms.py || die "inspect_syms failed"
 
       - name: Repack
         run: |
