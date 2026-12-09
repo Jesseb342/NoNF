@@ -100,50 +100,28 @@ jobs:
           PY
           python3 resolve.py "$FW" || die "resolve failed"
 
-      - name: Stub only _ngp_request_player_access
+      - name: Inspect login and access symbols
         run: |
           mkdir -p work
           exec > >(tee -a work/report.txt) 2>&1
           die() { echo "FAIL: $*"; exit 1; }
 
-          FW="work/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
-          read -r REQ_VA SEC_ADDR SEC_SIZE SEC_OFF < work/target.txt
+          cat > inspect_login.py <<'PY'
+          import subprocess, re
 
-          cat > patch_req_only.py <<'PY'
-          import struct, sys
-
-          fw, req_hex, sec_addr_hex, sec_off_hex = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4], 16)
-          req_va = int(req_hex, 16)
-          sec_addr = int(sec_addr_hex, 16)
-
-          raw = bytearray(open(fw, "rb").read())
-          magic, = struct.unpack_from(">I", raw, 0)
-          base, length = 0, len(raw)
-          if magic == 0xCAFEBABE:
-              nfat, = struct.unpack_from(">I", raw, 4)
-              for i in range(nfat):
-                  o = 8 + i * 20
-                  ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
-                  if ct == 0x0100000C:
-                      base, length = off, sz
-                      break
-
-          sl = bytearray(raw[base:base + length])
-          assert struct.unpack_from("<I", sl, 0)[0] == 0xFEEDFACF
-
-          fo = sec_off_hex + (req_va - sec_addr)
-          insns = [0xD2800000, 0xD65F03C0]  # mov x0, #0; ret
-          print(f"req@{hex(req_va)} before:", sl[fo:fo + 8].hex())
-          for idx, insn in enumerate(insns):
-              struct.pack_into("<I", sl, fo + idx * 4, insn)
-          print(f"req@{hex(req_va)} after: ", sl[fo:fo + 8].hex())
-          assert struct.unpack_from("<II", sl, fo) == tuple(insns)
-
-          raw[base:base + length] = sl
-          open(fw, "wb").write(raw)
-          print(f"REQ_STUB_ONLY=ok req@{hex(req_va)}")
+          nm = subprocess.run(["llvm-nm", "-n", "work/slice.bin"], capture_output=True, text=True).stdout
+          pat = re.compile(r"(login|signin|sign_in|access|auth)", re.IGNORECASE)
+          rows = []
+          for line in nm.splitlines():
+              p = line.split(None, 2)
+              if len(p) == 3 and pat.search(p[2]):
+                  rows.append(f"{p[0]} {p[1]} {p[2]}")
+          print(f"login/access matches: {len(rows)}")
+          for r in rows[:80]:
+              print(r)
+          print("INSPECT_LOGIN=ok")
           PY
-          python3 patch_req_only.py "$FW" "$REQ_VA" "$SEC_ADDR" "$SEC_OFF" || die "patch_req_only failed"
+          python3 inspect_login.py || die "inspect_login failed"
 
       - name: Repack
         run: |
