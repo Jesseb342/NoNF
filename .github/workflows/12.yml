@@ -207,7 +207,7 @@ jobs:
               page_sz,
               insert_foff,
               page_sz,
-              7,
+              5,
               5,
               0,
               0,
