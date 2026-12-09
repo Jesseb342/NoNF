@@ -15,13 +15,12 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y llvm python3 python3-pip unzip >/dev/null
-          pip3 install -q gdown
+          sudo apt-get install -y llvm python3 unzip curl >/dev/null
           command -v llvm-nm
           command -v llvm-objdump
-          command -v gdown
+          command -v curl
 
-      - name: Download target from Releases and reference from secret Game
+      - name: Download Storyteller (Releases) and Hades reference (secret Game)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GAME_URL: ${{ secrets.Game }}
@@ -37,10 +36,11 @@ jobs:
           [ -n "$TARGET_IPA" ] || die "no target .ipa found in Releases"
           echo "TARGET_IPA=$(basename "$TARGET_IPA")"
 
-          gdown --fuzzy "$GAME_URL" -O work/ref/hades_ref.ipa || die "gdown failed on secret Game"
+          curl -fSL --retry 3 "$GAME_URL" -o work/ref/hades_ref.ipa || die "curl failed on secret Game"
           [ -s work/ref/hades_ref.ipa ] || die "downloaded hades_ref.ipa is empty"
+          ls -lh work/ref/hades_ref.ipa
           file work/ref/hades_ref.ipa
-          unzip -tq work/ref/hades_ref.ipa >/dev/null || die "hades_ref.ipa is not a valid zip (check Drive sharing = Anyone with link)"
+          unzip -tq work/ref/hades_ref.ipa >/dev/null || die "hades_ref.ipa is not a valid IPA/zip archive"
 
           unzip -o -q "$TARGET_IPA" -d work/target/unpacked
           unzip -o -q work/ref/hades_ref.ipa -d work/ref/unpacked
@@ -166,14 +166,12 @@ jobs:
               print(f"  target va={hex(t_va) if t_va else 'None'} bytes={t_hex}")
               print(f"  ref    va={hex(r_va) if r_va else 'None'} bytes={r_hex}")
 
-          # Also disassemble any Hades NGP symbols whose first 4 bytes are ret/mov/b
           print("\n=== HADES REF SUSPECT STUBBED NGP SYMBOLS ===")
           for sym, r_va in sorted(ref_syms.items(), key=lambda x: x[1]):
               if ("ngp_" in sym or "PlayerAccess" in sym or "Login" in sym) and ref_text:
                   if ref_text[0] <= r_va < ref_text[0] + ref_text[1]:
                       fo = ref_text[2] + (r_va - ref_text[0])
                       w0, w1 = struct.unpack_from("<II", ref_sl, fo)
-                      # Check for ret (0xd65f03c0), mov x0/w0 imm, or unconditional b (0x14xxxxxx/0x17xxxxxx)
                       is_ret = (w0 == 0xD65F03C0) or (w1 == 0xD65F03C0)
                       is_b = ((w0 & 0xFC000000) == 0x14000000)
                       if is_ret or is_b:
