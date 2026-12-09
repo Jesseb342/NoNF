@@ -5,7 +5,7 @@
 - **Asset:** `com.netflix.NGP.Storyteller-1.9.9-Decrypted.ipa`
 - **Access question:** `_ngp_request_player_access` (expects JSON with `playerAccessInfo.membershipStatus`)
 - **Current rig (`.github/workflows/12.yml`):** Appends `__EXEC_PATCH` segment, assembles an AArch64 stub emitting the canned reply (`membershipStatus: 3`), and branches to it at entry.
-- **Status:** Stubbing `_ngp_profiles_get_current_profile` (`0x66e7c`) with `0` reverted app to splash + black screen; reverting only `0x66e7c` while keeping `0x64c30` stubbed.
+- **Status:** Reverting `0x66e7c` while keeping `0x64c30` stubbed still showed splash then black screen; switching to inspect login/access symbols.
 
 ## Cycle History
 | Cycle | Hypothesis / Change | Log Stop Point | Result |
@@ -19,4 +19,5 @@
 | 6 | Inspect NGP access/membership/login/session symbols in `NetflixGames` (`inspect_syms.py`) | `INSPECT_SYMS=ok` (`matched symbols: 1933`) | Listed NGP access/profile/login symbols including `0x64bbc` and `0x66e7c` |
 | 7 | Switch layer: stub `_ngp_show_netflix_access_ui_if_necessary` (`0x64bbc`) with `mov x0, #0; ret` | `UI_GATE_STUB=ok va=0x64bbc foff=0x64bbc` | Unchanged: still asking for account info |
 | 8 | Switch layer: stub `_ngp_profiles_get_current_profile` (`0x66e7c`) and `_ngp_request_player_access` (`0x64c30`) with `mov x0, #0; ret` | `PROFILE_STUB=ok req@0x64c30 prof@0x66e7c` | Reverted to splash screen then black screen, no logs |
-| 9 | Undo only the `0x66e7c` stub while keeping `mov x0, #0; ret` at `0x64c30` | Pending next Actions run + device launch | Pending |
+| 9 | Undo only the `0x66e7c` stub while keeping `mov x0, #0; ret` at `0x64c30` | `REQ_STUB_ONLY=ok req@0x64c30` | Splash then black screen, no logs |
+| 10 | Switch layer: inspect login/signin/access/auth symbols in `NetflixGames` (`inspect_login.py`) | Pending next Actions run | Pending |
