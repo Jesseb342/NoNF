@@ -5,7 +5,7 @@
 - **Asset:** `com.netflix.NGP.Storyteller-1.9.9-Decrypted.ipa`
 - **Access question:** `_ngp_request_player_access` (expects JSON with `playerAccessInfo.membershipStatus`)
 - **Current rig (`.github/workflows/12.yml`):** Appends `__EXEC_PATCH` segment, assembles an AArch64 stub emitting the canned reply (`membershipStatus: 3`), and branches to it at entry.
-- **Status:** Reference scan found only one `__LINKEDIT` pointer reference to `0x64c30`; app moves past splash and black screen to login prompt.
+- **Status:** Symbol scan found 1,933 matches including `_ngp_show_netflix_access_ui_if_necessary` (`0x64bbc`) and `_ngp_profiles_get_current_profile` (`0x66e7c`); stubbing `0x64bbc` next.
 
 ## Cycle History
 | Cycle | Hypothesis / Change | Log Stop Point | Result |
@@ -16,4 +16,5 @@
 | 3 | Switch layer: replace entry of `_ngp_request_player_access` with `ret` (`0xD65F03C0`), no `__EXEC_PATCH` or stub | `RET_PROBE=ok entry@0x64c30` (`report_3.txt`) | No longer force-closes immediately; shows brief splash screen then black screen, no logs |
 | 4 | Set `x0=0` then `ret` at `0x64c30` and log direct `bl` callers in `report.txt` | `ZERO_RET_PROBE=ok entry@0x64c30` (`bl callers: [] total: 0`) | Same result: splash followed by black screen and no logs |
 | 5 | Switch layer: scan `adrp`+`add` and 8-byte pointer references to `0x64c30` in `scan_refs.py` | `SCAN_REFS=ok` (`ptr refs: [('__LINKEDIT', '0x40a92b0')] total: 1`) | Moved past splash and black screen to login prompt; still no logs |
-| 6 | Inspect NGP access/membership/login/session symbols in `NetflixGames` (`inspect_syms.py`) | Pending next Actions run | Pending |
+| 6 | Inspect NGP access/membership/login/session symbols in `NetflixGames` (`inspect_syms.py`) | `INSPECT_SYMS=ok` (`matched symbols: 1933`) | Listed NGP access/profile/login symbols including `0x64bbc` and `0x66e7c` |
+| 7 | Switch layer: stub `_ngp_show_netflix_access_ui_if_necessary` (`0x64bbc`) with `mov x0, #0; ret` | Pending next Actions run + device launch | Pending |
