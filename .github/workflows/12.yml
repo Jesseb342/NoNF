@@ -108,7 +108,7 @@ jobs:
           python3 resolve.py "$FW" || die "resolve failed"
           cat work/target.txt
 
-      - name: Add executable segment (Option 3)
+      - name: Apply direct ret probe at target
         run: |
           mkdir -p work
           exec > >(tee -a work/report.txt) 2>&1
@@ -117,453 +117,11 @@ jobs:
           FW="work/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
           read -r VA SIZE SEC_ADDR SEC_SIZE SEC_OFF < work/target.txt
 
-          cat > add_seg.py <<'PY'
+          cat > ret_probe.py <<'PY'
           import struct, sys
 
-          fw_path = sys.argv[1]
-          va = int(sys.argv[2], 16)
-
-          raw = bytearray(open(fw_path, "rb").read())
-          magic, = struct.unpack_from(">I", raw, 0)
-          base, length = 0, len(raw)
-          if magic == 0xCAFEBABE:
-              nfat, = struct.unpack_from(">I", raw, 4)
-              pick = None
-              for i in range(nfat):
-                  o = 8 + i * 20
-                  ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
-                  if ct == 0x0100000C and (pick is None or cs < pick[1]):
-                      pick = (off, cs, sz)
-              assert pick, "no arm64 slice"
-              base, _, length = pick
-
-          sl = bytearray(raw[base:base + length])
-          assert struct.unpack_from("<I", sl, 0)[0] == 0xFEEDFACF
-
-          ncmds, sizeofcmds = struct.unpack_from("<II", sl, 16)
-          cmd_end = 32 + sizeofcmds
-
-          segs = []
-          min_foff = len(sl)
-          off = 32
-          for _ in range(ncmds):
-              cmd, cmdsize = struct.unpack_from("<II", sl, off)
-              if cmd == 0x19:
-                  segname = sl[off + 8:off + 24].rstrip(b"\0").decode(errors="replace")
-                  vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", sl, off + 24)
-                  nsects, = struct.unpack_from("<I", sl, off + 64)
-                  segs.append((segname, vmaddr, vmsize, fileoff, filesize))
-                  if fileoff > 0 and fileoff < min_foff:
-                      min_foff = fileoff
-                  so = off + 72
-                  for _ in range(nsects):
-                      _, _, s_foff = struct.unpack_from("<QQI", sl, so + 32)
-                      if s_foff > 0 and s_foff < min_foff:
-                          min_foff = s_foff
-                      so += 80
-              off += cmdsize
-
-          new_cmdsize = 72
-          if cmd_end + new_cmdsize > min_foff:
-              raise SystemExit(f"no header room: {cmd_end + new_cmdsize} > {min_foff}")
-
-          def align_up(x, a):
-              return (x + a - 1) & ~(a - 1)
-
-          def overlaps_any(start, end):
-              for _, vm, vsz, _, _ in segs:
-                  if max(start, vm) < min(end, vm + vsz):
-                      return True
-              return False
-
-          page_sz = 0x4000
-          max_dist = 0x8000000  # 128 MiB
-
-          cand = align_up(va + 0x4000000, page_sz)
-          if overlaps_any(cand, cand + page_sz) or abs(cand - va) >= max_dist:
-              highest_end = max((vm + vsz for _, vm, vsz, _, _ in segs), default=align_up(va + page_sz, page_sz))
-              cand2 = align_up(highest_end, page_sz)
-              if not overlaps_any(cand2, cand2 + page_sz) and abs(cand2 - va) < max_dist:
-                  cand = cand2
-              else:
-                  raise SystemExit("could not place new segment within +/- 128 MiB without overlap")
-
-          insert_foff = len(sl)
-          off = 32
-          for _ in range(ncmds):
-              cmd, cmdsize = struct.unpack_from("<II", sl, off)
-              if cmd == 0x1D:
-                  dataoff, datasize = struct.unpack_from("<II", sl, off + 8)
-                  if dataoff >= insert_foff:
-                      struct.pack_into("<I", sl, off + 8, dataoff + page_sz)
-              off += cmdsize
-
-          seg_cmd = struct.pack(
-              "<II16sQQQQiiII",
-              0x19,
-              new_cmdsize,
-              b"__EXEC_PATCH\x00\x00\x00\x00",
-              cand,
-              page_sz,
-              insert_foff,
-              page_sz,
-              5,
-              5,
-              0,
-              0,
-          )
-
-          sl[cmd_end:cmd_end] = seg_cmd
-          sl.extend(b"\x00" * page_sz)
-          struct.pack_into("<II", sl, 16, ncmds + 1, sizeofcmds + new_cmdsize)
-
-          open("work/slice.bin", "wb").write(sl)
-          raw[base:base + length] = sl
-          open(fw_path, "wb").write(raw)
-          print(f"ADDED_SEG vmaddr={hex(cand)} size={hex(page_sz)} foff={hex(insert_foff)} dist={cand - va}")
-          PY
-          python3 add_seg.py "$FW" "$VA" || die "add_seg failed"
-
-      - name: Build the trampoline
-        run: |
-          mkdir -p work
-          exec > >(tee -a work/report.txt) 2>&1
-          die() { echo "FAIL: $*"; exit 1; }
-
-          [ -s work/target.txt ] || die "work/target.txt missing - did Resolve succeed?"
-          read -r VA SIZE SEC_ADDR SEC_SIZE SEC_OFF < work/target.txt
-          echo "func=0x$VA __text=0x$SEC_ADDR+$SEC_SIZE"
-
-          cat > stub.S <<'ASM'
-                  .text
-                  . = TARGET
-                  .balign 4
-          main:
-                  sub     sp, sp, #0xa0
-                  stp     x29, x30, [sp, #0x90]
-                  mov     x29, sp
-                  mov     x14, x1
-                  mov     w17, w0
-                  mov     x16, sp
-                  add     x15, sp, #0x80
-                  mov     x13, #0
-                  cbz     w17, one
-          dig:
-                  mov     w9, #10
-                  udiv    w10, w17, w9
-                  msub    w11, w10, w9, w17
-                  add     w11, w11, #48
-                  strb    w11, [x15, x13]
-                  add     x13, x13, #1
-                  mov     w17, w10
-                  cbnz    w17, dig
-                  b       rev
-          one:
-                  mov     w11, #48
-                  strb    w11, [x15]
-                  mov     x13, #1
-          rev:
-                  adrp    x12, pre
-                  add     x12, x12, :lo12:pre
-                  mov     x0, x16
-                  mov     x2, #11
-                  bl      copy
-                  sub     x13, x13, #1
-          rloop:
-                  ldrb    w11, [x15, x13]
-                  strb    w11, [x0], #1
-                  subs    x13, x13, #1
-                  b.pl    rloop
-                  adrp    x12, post
-                  add     x12, x12, :lo12:post
-                  mov     x2, #91
-                  bl      copy
-                  mov     x0, x16
-                  mov     x1, x14
-                  blr     x14
-                  ldp     x29, x30, [sp, #0x90]
-                  add     sp, sp, #0xa0
-                  ret
-          copy:
-                  mov     x3, #0
-          1:
-                  cbz     x2, 2f
-                  ldrb    w4, [x12, x3]
-                  strb    w4, [x0, x3]
-                  add     x3, x3, #1
-                  sub     x2, x2, #1
-                  b       1b
-          2:
-                  add     x0, x0, x3
-                  ret
-                  .balign 8
-          pre:
-                  .ascii  "{\"tracker\":"
-          post:
-                  .ascii  ",\"error\":{\"code\":0,\"message\":\"\"},\"playerAccessInfo\":{\"playerID\":\"1\",\"membershipStatus\":3}}"
-                  .byte   0
-          post_end:
-                  .if (post_end - post) != 91
-                  .error "post length changed - update the mov x2 immediate"
-                  .endif
-          ASM
-
-          aarch64-linux-gnu-as --defsym TARGET=0x0 stub.S -o work/pass1.o || die "pass1 assembly failed"
-          llvm-nm work/pass1.o > work/syms1.txt || die "llvm-nm failed"
-          A=$(awk '$3=="main"{print $1}' work/syms1.txt)
-          B=$(awk '$3=="post_end"{print $1}' work/syms1.txt)
-          [ -n "$A" ] && [ -n "$B" ] || die "could not read symbols"
-          RAW_LEN=$(( 16#$B - 16#$A ))
-          LEN=$(( (RAW_LEN + 3) & ~3 ))
-          echo "raw stub length: $RAW_LEN (aligned: $LEN)"
-          [ "$RAW_LEN" -gt 0 ] || die "bad length $RAW_LEN"
-
-          VA_DEC=$(( 16#$VA ))
-          SLOT_DEC=$(python3 - "$LEN" <<'PY'
-          import struct, sys
-          ln = int(sys.argv[1])
-          sl = open("work/slice.bin", "rb").read()
-          ncmds, = struct.unpack_from("<I", sl, 16)
-          off = 32
-          for _ in range(ncmds):
-              cmd, cmdsize = struct.unpack_from("<II", sl, off)
-              if cmd == 0x19:
-                  segname = sl[off + 8:off + 24].rstrip(b"\0").decode(errors="replace")
-                  vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", sl, off + 24)
-                  if segname == "__EXEC_PATCH":
-                      assert filesize >= ln
-                      print(vmaddr)
-                      sys.exit(0)
-              off += cmdsize
-          raise SystemExit("__EXEC_PATCH segment not found")
-          PY
-          ) || die "could not locate __EXEC_PATCH segment"
-
-          SLOT=$(printf '%x' "$SLOT_DEC")
-          DIST=$(( SLOT_DEC - VA_DEC ))
-          echo "slot: 0x$SLOT  (in __EXEC_PATCH, size >= $LEN)"
-          echo "branch distance: $DIST"
-          [ "$DIST" -ne 0 ] && [ "${DIST#-}" -lt 134217728 ] || die "branch out of range"
-
-          python3 - "$SLOT" "$LEN" <<'PY' || die "slot invalid in __EXEC_PATCH"
-          import struct, sys
-          slot, ln = int(sys.argv[1], 16), int(sys.argv[2])
-          sl = open("work/slice.bin", "rb").read()
-          ncmds, = struct.unpack_from("<I", sl, 16)
-          off = 32
-          fo_slot = None
-          for _ in range(ncmds):
-              cmd, cmdsize = struct.unpack_from("<II", sl, off)
-              if cmd == 0x19:
-                  vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", sl, off + 24)
-                  if vmaddr <= slot < vmaddr + vmsize:
-                      fo_slot = fileoff + (slot - vmaddr)
-                      break
-              off += cmdsize
-          assert fo_slot is not None, "slot unmapped"
-          chunk = sl[fo_slot:fo_slot + ln]
-          print(f"slot file offset: {hex(fo_slot)}")
-          print("first 16 at slot:", chunk[:16].hex())
-          assert len(chunk) == ln and not any(chunk), "slot not zero-filled"
-          print("slot is zero padding: ok")
-          PY
-
-          aarch64-linux-gnu-as --defsym TARGET=0x$SLOT stub.S -o work/stub.o || die "final assembly failed"
-          llvm-nm work/stub.o > work/syms.txt || die "llvm-nm failed"
-          A2=$(awk '$3=="main"{print $1}' work/syms.txt)
-          B2=$(awk '$3=="post_end"{print $1}' work/syms.txt)
-          RAW_LEN2=$(( 16#$B2 - 16#$A2 ))
-          [ "$RAW_LEN2" = "$RAW_LEN" ] || die "length changed between passes ($RAW_LEN -> $RAW_LEN2)"
-          [ "$(( 16#$A2 ))" = "$SLOT_DEC" ] || die "stub did not assemble at slot"
-
-          aarch64-linux-gnu-objcopy -O binary --only-section=.text work/stub.o work/stub.padded || die "objcopy failed"
-          tail -c "$RAW_LEN" work/stub.padded > work/stub.raw.bin || die "tail failed"
-
-          python3 - "work/stub.o" "work/stub.raw.bin" "work/stub.bin" "$SLOT_DEC" "$LEN" <<'PY' || die "reloc fixup failed"
-          import subprocess, sys, struct
-
-          obj_path, raw_bin_path, out_bin_path, slot_va, pad_len = (
-              sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
-          )
-          blob = bytearray(open(raw_bin_path, "rb").read())
-
-          def encode_adrp(rd: int, pc: int, target: int) -> int:
-              delta_pages = (target >> 12) - (pc >> 12)
-              imm21 = delta_pages & ((1 << 21) - 1)
-              immlo = imm21 & 0x3
-              immhi = (imm21 >> 2) & 0x7FFFF
-              return (1 << 31) | (immlo << 29) | (0b10000 << 24) | (immhi << 5) | (rd & 0x1F)
-
-          def patch_add_imm12(word: int, imm12: int) -> int:
-              return (word & ~(0xFFF << 10)) | ((imm12 & 0xFFF) << 10)
-
-          rel_out = subprocess.run(["llvm-readelf", "-r", obj_path], capture_output=True, text=True, check=True).stdout
-          applied = 0
-          for line in rel_out.splitlines():
-              parts = line.split()
-              r_type = next((tok for tok in parts if tok.startswith("R_AARCH64_")), None)
-              if r_type is not None:
-                  r_off = int(parts[0], 16) - slot_va
-                  addend = 0
-                  if "+" in parts:
-                      p_idx = parts.index("+")
-                      if p_idx + 1 < len(parts):
-                          tok = parts[p_idx + 1]
-                          addend = int(tok, 16)
-                  target = addend
-                  pc = slot_va + r_off
-                  if r_type == "R_AARCH64_ADR_PREL_PG_HI21":
-                      w, = struct.unpack_from("<I", blob, r_off)
-                      rd = w & 0x1F
-                      struct.pack_into("<I", blob, r_off, encode_adrp(rd, pc, target))
-                      applied += 1
-                  elif r_type == "R_AARCH64_ADD_ABS_LO12_NC":
-                      w, = struct.unpack_from("<I", blob, r_off)
-                      struct.pack_into("<I", blob, r_off, patch_add_imm12(w, target & 0xFFF))
-                      applied += 1
-                  else:
-                      raise SystemExit(f"unsupported relocation: {r_type}")
-
-          if len(blob) < pad_len:
-              blob.extend(b"\x00" * (pad_len - len(blob)))
-          open(out_bin_path, "wb").write(blob[:pad_len])
-          print(f"resolved {applied} relocations, output len={len(blob[:pad_len])}")
-          PY
-
-          [ "$(stat -c%s work/stub.bin)" = "$LEN" ] || die "blob size mismatch"
-
-          HDR=$(od -An -tx1 -N4 work/stub.bin | tr -d ' \n')
-          echo "first word: $HDR"
-          [ "$HDR" = "ff8302d1" ] || die "prologue mismatch: got $HDR want ff8302d1 (sub sp,sp,#0xa0)"
-          echo "SLOT=$SLOT" >> "$GITHUB_ENV"
-          echo "RESULT_BUILD=ok bytes=$LEN"
-          llvm-objdump -d work/stub.o | sed -n '1,80p' || true
-
-      - name: Static verification
-        run: |
-          mkdir -p work
-          exec > >(tee -a work/report.txt) 2>&1
-          die() { echo "FAIL: $*"; exit 1; }
-
-          read -r VA SIZE SEC_ADDR SEC_SIZE SEC_OFF < work/target.txt
-          echo "relocations resolved in stub.bin"
-
-          cat > check.py <<'PY'
-          import struct, sys, json
-          blob = open("work/stub.bin", "rb").read()
-          va = int(sys.argv[1], 16); size = int(sys.argv[2])
-          fail = []
-          def bad(m): fail.append(m)
-
-          POST = ',"error":{"code":0,"message":""},"playerAccessInfo":{"playerID":"1","membershipStatus":3}}'
-          PRE = '{"tracker":'
-          if PRE.encode() not in blob: bad("prefix missing")
-          if POST.encode() not in blob: bad("postfix missing")
-          pre_off = blob.find(PRE.encode())
-          post_off = blob.find(POST.encode())
-          post_nul_idx = blob.find(POST.encode() + b"\x00")
-          if post_nul_idx < 0:
-              bad("postfix + NUL missing")
-          elif pre_off >= 0:
-              str_region = blob[pre_off : post_nul_idx + len(POST) + 1]
-              if str_region.count(b"\x00") != 1:
-                  bad(f"NUL count in string region != 1 ({str_region.count(b'\x00')})")
-              if not str_region.endswith(b"\x00"):
-                  bad("string region does not end with NUL")
-          if len(POST) + 1 != 91: bad(f"post len {len(POST)+1} != 91")
-          if b"\x62\x0b\x80\xd2" not in blob: bad("mov x2,#91 not found")
-
-          if len(blob) % 4: bad("blob not word aligned")
-          n = len(blob) // 4
-          words = struct.unpack_from(f"<{n}I", blob, 0)
-
-          def adrp_target(w, pc):
-              imm = (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)
-              if imm & (1 << 20): imm -= (1 << 21)
-              return (pc & ~0xFFF) + (imm << 12)
-
-          print(f"pre @+{hex(pre_off)} post @+{hex(post_off)} len {len(blob)}")
-
-          found = []
-          for i, w in enumerate(words):
-              if (w & 0x9F000000) == 0x90000000:
-                  pc = va + i * 4
-                  rd = w & 0x1F
-                  tgt_page = adrp_target(w, pc)
-                  if i + 1 >= n:
-                      bad(f"adrp@{hex(pc)} at end"); continue
-                  nxt = words[i + 1]
-                  if (nxt & 0xFF800000) != 0x91000000 or (nxt & 0x1F) != rd:
-                      bad(f"adrp@{hex(pc)} not followed by add x{rd}"); continue
-                  resolved = tgt_page + ((nxt >> 10) & 0xFFF)
-                  want = {va + pre_off, va + post_off}
-                  print(f"  adrp/add@{hex(pc)} -> {hex(resolved)} (want {[hex(x) for x in sorted(want)]})")
-                  if resolved in want:
-                      found.append(resolved)
-                  else:
-                      bad(f"adrp/add@{hex(pc)} -> {hex(resolved)}, want {[hex(x) for x in want]}")
-          if len(found) != 2: bad(f"resolved {len(found)}/2 data refs")
-
-          for i, w in enumerate(words):
-              if (w & 0xFC000000) == 0x14000000:
-                  o = w & 0x3FFFFFF
-                  if o & 0x2000000: o -= 0x4000000
-                  t = i * 4 + o * 4
-                  if not (0 <= t < len(blob)): bad(f"b@{hex(va+i*4)} -> +{t} out of blob")
-                  elif t % 4: bad(f"b@{hex(va+i*4)} unaligned +{t}")
-              if (w & 0xFF000010) == 0x54000000:
-                  o = (w >> 5) & 0x7FFFF
-                  if o & 0x40000: o -= 0x80000
-                  t = i * 4 + o * 4
-                  if not (0 <= t < len(blob)): bad(f"b.cond@{hex(va+i*4)} -> +{t} out of blob")
-              if (w & 0x7E000000) == 0x34000000:
-                  o = (w >> 5) & 0x7FFFF
-                  if o & 0x40000: o -= 0x80000
-                  t = i * 4 + o * 4
-                  if not (0 <= t < len(blob)): bad(f"cbz/cbnz@{hex(va+i*4)} -> +{t} out of blob")
-
-          def build(t):
-              d = ""
-              if t == 0:
-                  d = "0"
-              else:
-                  while t:
-                      d += chr(48 + t % 10); t //= 10
-                  d = d[::-1]
-              return PRE + d + POST
-
-          for t in (0, 7, 42, 1000, 4294967295):
-              s = build(t)
-              try:
-                  o = json.loads(s)
-              except Exception as e:
-                  bad(f"tracker {t}: invalid JSON ({e})"); continue
-              if o["tracker"] != t: bad(f"tracker {t} round-trips to {o['tracker']}")
-              if o["playerAccessInfo"]["membershipStatus"] != 3: bad("membershipStatus != 3")
-              if len(s) + 1 > 0x80: bad(f"tracker {t}: {len(s)+1} overruns buffer")
-          print("sample:", build(42))
-
-          if fail:
-              print("\n=== FAIL ===")
-              for f in fail: print(" -", f)
-              sys.exit(1)
-          print("\n=== STATIC VERIFICATION PASSED ===")
-          PY
-          python3 check.py "$SLOT" "$SEC_SIZE" || die "static verification failed"
-
-      - name: Apply the patch
-        run: |
-          exec > >(tee -a work/report.txt) 2>&1
-          die() { echo "FAIL: $*"; exit 1; }
-
-          FW="work/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
-          read -r VA SIZE SEC_ADDR SEC_SIZE SEC_OFF < work/target.txt
-
-          cat > apply.py <<'PY'
-          import struct, sys
-          fw, blob_path = sys.argv[1], sys.argv[2]
-          va, slot = int(sys.argv[3], 16), int(sys.argv[4], 16)
-          blob = open(blob_path, "rb").read()
+          fw, va_hex = sys.argv[1], sys.argv[2]
+          va = int(va_hex, 16)
           raw = bytearray(open(fw, "rb").read())
           magic, = struct.unpack_from(">I", raw, 0)
           base, length = 0, len(raw)
@@ -575,6 +133,7 @@ jobs:
                   if ct == 0x0100000C:
                       base, length = off, sz
                       break
+
           sl = bytearray(raw[base:base + length])
           assert struct.unpack_from("<I", sl, 0)[0] == 0xFEEDFACF
 
@@ -588,49 +147,29 @@ jobs:
                   segs.append((seg, vmaddr, vmsize, fileoff))
               off += cmdsize
 
-          def foff_for(addr):
-              for seg, vmaddr, vmsize, fileoff in segs:
-                  if vmaddr <= addr < vmaddr + vmsize:
-                      return fileoff + (addr - vmaddr)
-              raise SystemExit(f"{hex(addr)} not mapped")
+          fo_fn = None
+          for seg, vmaddr, vmsize, fileoff in segs:
+              if vmaddr <= va < vmaddr + vmsize:
+                  fo_fn = fileoff + (va - vmaddr)
+                  break
+          assert fo_fn is not None, f"{hex(va)} not mapped"
 
-          fo_slot = foff_for(slot)
-          fo_fn = foff_for(va)
-
-          print("slot before:", sl[fo_slot:fo_slot + 16].hex())
-          sl[fo_slot:fo_slot + len(blob)] = blob
-          if bytes(sl[fo_slot:fo_slot + len(blob)]) != blob:
-              raise SystemExit("stub write mismatch")
-          print("slot after: ", sl[fo_slot:fo_slot + 16].hex())
-
-          disp = (slot - va) >> 2
-          branch = 0x14000000 | (disp & 0x3FFFFFF)
-          print("branch before:", sl[fo_fn:fo_fn + 16].hex())
-          struct.pack_into("<I", sl, fo_fn, branch)
-          print("branch after: ", sl[fo_fn:fo_fn + 16].hex())
-          if struct.unpack_from("<I", sl, fo_fn)[0] != branch:
-              raise SystemExit("branch write mismatch")
+          ret_insn = 0xD65F03C0  # AArch64 ret
+          print("entry before:", sl[fo_fn:fo_fn + 16].hex())
+          struct.pack_into("<I", sl, fo_fn, ret_insn)
+          print("entry after: ", sl[fo_fn:fo_fn + 16].hex())
+          assert struct.unpack_from("<I", sl, fo_fn)[0] == ret_insn
 
           raw[base:base + length] = sl
           open(fw, "wb").write(raw)
-          print(f"MATCH=ok stub@{hex(fo_slot)} branch@{hex(fo_fn)}")
+          print(f"RET_PROBE=ok entry@{hex(fo_fn)}")
           PY
-          python3 apply.py "$FW" work/stub.bin "$VA" "$SLOT" || die "apply failed"
-
-      - name: Verify in place
-        run: |
-          exec > >(tee -a work/report.txt) 2>&1
-          FW="work/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
-          echo "--- function entry (expect a single b) ---"
-          llvm-objdump --macho --disassemble "$FW" 2>/dev/null \
-            | grep -A 4 "<_ngp_request_player_access>:" | head -6 || true
-          echo "--- stub body at slot 0x$SLOT ---"
-          llvm-objdump --macho --disassemble "$FW" 2>/dev/null \
-            | grep -A 60 "0*$SLOT:" | head -64 || true
-          echo "--- expect: b at entry; sub sp / udiv / msub / strb / blr / ret at slot ---"
+          python3 ret_probe.py "$FW" "$VA" || die "ret_probe failed"
 
       - name: Repack
         run: |
+          mkdir -p work
+          exec > >(tee -a work/report.txt) 2>&1
           cd work && rm -f ../patched.ipa && zip -r -q ../patched.ipa Payload && cd ..
           ls -lh patched.ipa
           sha256sum patched.ipa
