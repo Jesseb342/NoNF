@@ -1,0 +1,191 @@
+name: 13 - Compare Hades reference vs Storyteller
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y llvm python3 python3-pip unzip >/dev/null
+          pip3 install -q gdown
+          command -v llvm-nm
+          command -v llvm-objdump
+          command -v gdown
+
+      - name: Download target from Releases and reference from secret Game
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GAME_URL: ${{ secrets.Game }}
+        run: |
+          mkdir -p work/target work/ref
+          exec > >(tee -a work/compare_report.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          [ -n "$GAME_URL" ] || die "secret Game is empty or missing"
+
+          gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work/target
+          TARGET_IPA=$(ls work/target/*.ipa 2>/dev/null | head -n 1)
+          [ -n "$TARGET_IPA" ] || die "no target .ipa found in Releases"
+          echo "TARGET_IPA=$(basename "$TARGET_IPA")"
+
+          gdown --fuzzy "$GAME_URL" -O work/ref/hades_ref.ipa || die "gdown failed on secret Game"
+          [ -s work/ref/hades_ref.ipa ] || die "downloaded hades_ref.ipa is empty"
+          file work/ref/hades_ref.ipa
+          unzip -tq work/ref/hades_ref.ipa >/dev/null || die "hades_ref.ipa is not a valid zip (check Drive sharing = Anyone with link)"
+
+          unzip -o -q "$TARGET_IPA" -d work/target/unpacked
+          unzip -o -q work/ref/hades_ref.ipa -d work/ref/unpacked
+          echo "DOWNLOAD_AND_UNPACK=ok"
+
+      - name: Compare Mach-O structure, entry bytes, and NGP symbols
+        run: |
+          exec > >(tee -a work/compare_report.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          python3 - <<'PY'
+          import glob, os, re, struct, subprocess
+
+          def find_netflix_fw(root):
+              hits = glob.glob(os.path.join(root, "Payload", "*.app", "Frameworks", "NetflixGames.framework", "NetflixGames"))
+              return hits[0] if hits else None
+
+          def extract_arm64(fw_path, out_slice):
+              raw = open(fw_path, "rb").read()
+              magic, = struct.unpack_from(">I", raw, 0)
+              base, length = 0, len(raw)
+              if magic == 0xCAFEBABE:
+                  nfat, = struct.unpack_from(">I", raw, 4)
+                  pick = None
+                  for i in range(nfat):
+                      o = 8 + i * 20
+                      ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
+                      if ct == 0x0100000C and (pick is None or cs < pick[1]):
+                          pick = (off, cs, sz)
+                  assert pick, f"no arm64 slice in {fw_path}"
+                  base, _, length = pick
+              sl = raw[base:base + length]
+              assert struct.unpack_from("<I", sl, 0)[0] == 0xFEEDFACF, "not 64-bit Mach-O"
+              open(out_slice, "wb").write(sl)
+              return sl
+
+          def parse_macho(sl):
+              ncmds, = struct.unpack_from("<I", sl, 16)
+              off = 32
+              segs = []
+              sec_text = None
+              for _ in range(ncmds):
+                  cmd, cmdsize = struct.unpack_from("<II", sl, off)
+                  if cmd == 0x19:
+                      segname = sl[off + 8:off + 24].rstrip(b"\0").decode(errors="replace")
+                      vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", sl, off + 24)
+                      maxprot, initprot, nsects = struct.unpack_from("<iiI", sl, off + 56)
+                      segs.append((segname, vmaddr, vmsize, fileoff, filesize, initprot))
+                      so = off + 72
+                      for _ in range(nsects):
+                          sectname = sl[so:so + 16].rstrip(b"\0").decode(errors="replace")
+                          s_seg = sl[so + 16:so + 32].rstrip(b"\0").decode(errors="replace")
+                          addr, size, foff = struct.unpack_from("<QQI", sl, so + 32)
+                          if s_seg == "__TEXT" and sectname == "__text":
+                              sec_text = (addr, size, foff)
+                          so += 80
+                  off += cmdsize
+              return segs, sec_text
+
+          def get_symbols(slice_path):
+              nm = subprocess.run(["llvm-nm", "-n", slice_path], capture_output=True, text=True).stdout
+              syms = {}
+              for line in nm.splitlines():
+                  p = line.split()
+                  if len(p) >= 3 and p[1] in ("T", "t"):
+                      try:
+                          syms[p[2]] = int(p[0], 16)
+                      except ValueError:
+                          pass
+              return syms
+
+          tgt_fw = find_netflix_fw("work/target/unpacked")
+          ref_fw = find_netflix_fw("work/ref/unpacked")
+          assert tgt_fw, "Storyteller NetflixGames framework missing"
+          print("TARGET_FW:", tgt_fw)
+          print("REF_FW:", ref_fw)
+
+          print("\n=== TARGET (Storyteller) SEGMENTS ===")
+          tgt_sl = extract_arm64(tgt_fw, "work/target_slice.bin")
+          tgt_segs, tgt_text = parse_macho(tgt_sl)
+          for s in tgt_segs:
+              print(f"  {s[0]:16s} vm={hex(s[1])} vsz={hex(s[2])} foff={hex(s[3])} prot={s[5]}")
+
+          if not ref_fw:
+              print("NO NetflixGames.framework in Hades reference; listing Frameworks:")
+              for p in glob.glob("work/ref/unpacked/Payload/*.app/Frameworks/*"):
+                  print(" ", os.path.basename(p))
+              raise SystemExit(0)
+
+          print("\n=== REFERENCE (Hades) SEGMENTS ===")
+          ref_sl = extract_arm64(ref_fw, "work/ref_slice.bin")
+          ref_segs, ref_text = parse_macho(ref_sl)
+          for s in ref_segs:
+              print(f"  {s[0]:16s} vm={hex(s[1])} vsz={hex(s[2])} foff={hex(s[3])} prot={s[5]}")
+
+          tgt_syms = get_symbols("work/target_slice.bin")
+          ref_syms = get_symbols("work/ref_slice.bin")
+
+          watch = [
+              "_ngp_request_player_access",
+              "_ngp_show_netflix_access_ui_if_necessary",
+              "_ngp_access_set_event_callback",
+              "_ngp_access_show_netflix_button",
+              "_ngp_access_get_player_authorization_code",
+              "_ngp_profiles_get_current_profile",
+              "_ngp_profiles_get_profiles",
+              "_ngp_test_login",
+          ]
+
+          print("\n=== KEY SYMBOL ENTRY BYTES (TARGET vs HADES REF) ===")
+          for sym in watch:
+              t_va = tgt_syms.get(sym)
+              r_va = ref_syms.get(sym)
+              t_hex = "missing"
+              r_hex = "missing"
+              if t_va is not None and tgt_text:
+                  fo = tgt_text[2] + (t_va - tgt_text[0])
+                  t_hex = tgt_sl[fo:fo + 16].hex()
+              if r_va is not None and ref_text:
+                  fo = ref_text[2] + (r_va - ref_text[0])
+                  r_hex = ref_sl[fo:fo + 16].hex()
+              print(f"{sym}:")
+              print(f"  target va={hex(t_va) if t_va else 'None'} bytes={t_hex}")
+              print(f"  ref    va={hex(r_va) if r_va else 'None'} bytes={r_hex}")
+
+          # Also disassemble any Hades NGP symbols whose first 4 bytes are ret/mov/b
+          print("\n=== HADES REF SUSPECT STUBBED NGP SYMBOLS ===")
+          for sym, r_va in sorted(ref_syms.items(), key=lambda x: x[1]):
+              if ("ngp_" in sym or "PlayerAccess" in sym or "Login" in sym) and ref_text:
+                  if ref_text[0] <= r_va < ref_text[0] + ref_text[1]:
+                      fo = ref_text[2] + (r_va - ref_text[0])
+                      w0, w1 = struct.unpack_from("<II", ref_sl, fo)
+                      # Check for ret (0xd65f03c0), mov x0/w0 imm, or unconditional b (0x14xxxxxx/0x17xxxxxx)
+                      is_ret = (w0 == 0xD65F03C0) or (w1 == 0xD65F03C0)
+                      is_b = ((w0 & 0xFC000000) == 0x14000000)
+                      if is_ret or is_b:
+                          print(f"  {hex(r_va)} {sym}: {ref_sl[fo:fo + 12].hex()}")
+
+          print("\nCOMPARE_DONE=ok")
+          PY
+
+      - name: Upload compare report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compare_report
+          path: work/compare_report.txt
+          retention-days: 7
