@@ -90,38 +90,30 @@ jobs:
                   except ValueError: pass
           syms.sort()
 
-          resolved = {}
-          for target_name in ("_ngp_request_player_access", "_ngp_profiles_get_current_profile"):
-              hits = [a for a, n in syms if n.endswith(target_name.lstrip("_"))]
-              assert hits, f"symbol not found: {target_name}"
-              resolved[target_name] = hits[0]
-              print(f"found {target_name} va={hex(hits[0])}")
-
-          req_va = resolved["_ngp_request_player_access"]
-          prof_va = resolved["_ngp_profiles_get_current_profile"]
+          hits = [a for a, n in syms if n.endswith("ngp_request_player_access")]
+          assert hits, "symbol not found: _ngp_request_player_access"
+          req_va = hits[0]
+          print(f"found _ngp_request_player_access va={hex(req_va)}")
           with open("work/target.txt", "w") as f:
-              f.write(f"{req_va:x} {prof_va:x} {sec[0]:x} {sec[1]} {sec[2]:x}\n")
+              f.write(f"{req_va:x} {sec[0]:x} {sec[1]} {sec[2]:x}\n")
           print("RESOLVE=ok")
           PY
           python3 resolve.py "$FW" || die "resolve failed"
 
-      - name: Stub access and current-profile functions
+      - name: Stub only _ngp_request_player_access
         run: |
           mkdir -p work
           exec > >(tee -a work/report.txt) 2>&1
           die() { echo "FAIL: $*"; exit 1; }
 
           FW="work/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
-          read -r REQ_VA PROF_VA SEC_ADDR SEC_SIZE SEC_OFF < work/target.txt
+          read -r REQ_VA SEC_ADDR SEC_SIZE SEC_OFF < work/target.txt
 
-          cat > patch_profile.py <<'PY'
+          cat > patch_req_only.py <<'PY'
           import struct, sys
 
-          fw, req_hex, prof_hex, sec_addr_hex, sec_off_hex = (
-              sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5], 16)
-          )
+          fw, req_hex, sec_addr_hex, sec_off_hex = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4], 16)
           req_va = int(req_hex, 16)
-          prof_va = int(prof_hex, 16)
           sec_addr = int(sec_addr_hex, 16)
 
           raw = bytearray(open(fw, "rb").read())
@@ -139,20 +131,19 @@ jobs:
           sl = bytearray(raw[base:base + length])
           assert struct.unpack_from("<I", sl, 0)[0] == 0xFEEDFACF
 
+          fo = sec_off_hex + (req_va - sec_addr)
           insns = [0xD2800000, 0xD65F03C0]  # mov x0, #0; ret
-          for label, va in (("req", req_va), ("prof", prof_va)):
-              fo = sec_off_hex + (va - sec_addr)
-              print(f"{label}@{hex(va)} before:", sl[fo:fo + 8].hex())
-              for idx, insn in enumerate(insns):
-                  struct.pack_into("<I", sl, fo + idx * 4, insn)
-              print(f"{label}@{hex(va)} after: ", sl[fo:fo + 8].hex())
-              assert struct.unpack_from("<II", sl, fo) == tuple(insns)
+          print(f"req@{hex(req_va)} before:", sl[fo:fo + 8].hex())
+          for idx, insn in enumerate(insns):
+              struct.pack_into("<I", sl, fo + idx * 4, insn)
+          print(f"req@{hex(req_va)} after: ", sl[fo:fo + 8].hex())
+          assert struct.unpack_from("<II", sl, fo) == tuple(insns)
 
           raw[base:base + length] = sl
           open(fw, "wb").write(raw)
-          print(f"PROFILE_STUB=ok req@{hex(req_va)} prof@{hex(prof_va)}")
+          print(f"REQ_STUB_ONLY=ok req@{hex(req_va)}")
           PY
-          python3 patch_profile.py "$FW" "$REQ_VA" "$PROF_VA" "$SEC_ADDR" "$SEC_OFF" || die "patch_profile failed"
+          python3 patch_req_only.py "$FW" "$REQ_VA" "$SEC_ADDR" "$SEC_OFF" || die "patch_req_only failed"
 
       - name: Repack
         run: |
