@@ -5,7 +5,7 @@
 - **Asset:** `com.netflix.NGP.Storyteller-1.9.9-Decrypted.ipa`
 - **Access question:** `_ngp_request_player_access` (expects JSON with `playerAccessInfo.membershipStatus`)
 - **Current rig (`.github/workflows/12.yml`):** Appends `__EXEC_PATCH` segment, assembles an AArch64 stub emitting the canned reply (`membershipStatus: 3`), and branches to it at entry.
-- **Status:** Cycle 16 report ruled out entry stubs on key `Hades` `NetflixGames` NGP functions; Cycle 18 bundle/framework scan awaiting output.
+- **Status:** Cycle 21 `13.yml` check in progress; awaiting `compare_report.txt`.
 
 ## Cycle History
 | Cycle | Hypothesis / Change | Log Stop Point | Result |
@@ -28,6 +28,8 @@
 | 15 | Create `.github/workflows/13.yml` to download `Hades` IPA via `gdown --fuzzy` on secret `Game` | `gdown: error: unrecognized arguments: --fuzzy` | Failed: `--fuzzy` unrecognized; `Game` is a direct web URL to a raw `.ipa` |
 | 16 | Replace `gdown --fuzzy` with `curl -fSL` in `.github/workflows/13.yml` | `COMPARE_DONE=ok` (3.2G `Hades` IPA downloaded & diffed) | `Hades` `NetflixGames` entry bytes for key `ngp_*` symbols are unpatched |
 | 17 | Status note while running direct `Game` URL download in `13.yml` | Run completed in Cycle 16 | Direct URL download succeeded |
-| 18 | Switch layer: compare app frameworks and scan main app / other frameworks for NGP/login symbols in `13.yml` | Awaiting Cycle 18 `compare_report.txt` output | Pending |
+| 18 | Switch layer: compare app frameworks and scan main app / other frameworks for NGP/login symbols in `13.yml` | `BUNDLE_DIFF_DONE=ok` | `UnityFramework` has 57 `_ngp_*` matches; `Hades` has `NG.dylib` & `DeltaDNA` |
 | 19 | Analysis check on `Hades` comparison utility for `Storyteller` login check | User analysis Q&A | Assessed negative finding on `NetflixGames` entry prologues |
-| 20 | Mechanism check on whether `Hades`'s bypass mechanism is known yet | Pending Cycle 18 `compare_report.txt` output | Pending |
+| 20 | Mechanism check on whether `Hades`'s bypass mechanism is known yet | User mechanism Q&A | Confirmed `Hades` bypass mechanism is not yet identified |
+| 21 | Switch layer: inspect `NG.dylib` in `Hades` and access/login imports in `Storyteller` `UnityFramework` | Pending Cycle 21 `compare_report.txt` output | Pending |
+| 22 | Checkpoint: awaiting Cycle 21 `NG.dylib` and `UnityFramework` report paste | Pending user paste | Pending |
