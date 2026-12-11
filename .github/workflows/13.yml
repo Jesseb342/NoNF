@@ -15,9 +15,10 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y llvm python3 unzip curl >/dev/null
+          sudo apt-get install -y llvm python3 unzip curl binutils >/dev/null
           command -v llvm-nm
           command -v llvm-objdump
+          command -v strings
           command -v curl
 
       - name: Download Storyteller (Releases) and Hades reference (secret Game)
@@ -45,61 +46,44 @@ jobs:
           unzip -o -q work/ref/hades_ref.ipa -d work/ref/unpacked
           echo "DOWNLOAD_AND_UNPACK=ok"
 
-      - name: Compare app bundles, frameworks, and non-NetflixGames NGP symbols
+      - name: Inspect NG.dylib and UnityFramework/NetflixGames clues
         run: |
           exec > >(tee -a work/compare_report.txt) 2>&1
           die() { echo "FAIL: $*"; exit 1; }
 
           python3 - <<'PY'
-          import glob, os, re, subprocess
+          import os, re, subprocess
 
-          def find_app_dir(root):
-              hits = glob.glob(os.path.join(root, "Payload", "*.app"))
-              return hits[0] if hits else None
+          ng_dylib = "work/ref/unpacked/Payload/Game.iOS.Netflix.app/Frameworks/NG.dylib"
+          print("=== HADES NG.dylib INSPECTION ===")
+          if os.path.isfile(ng_dylib):
+              print("size:", os.path.getsize(ng_dylib))
+              nm = subprocess.run(["llvm-nm", "-n", ng_dylib], capture_output=True, text=True).stdout
+              lines = [ln.strip() for ln in nm.splitlines() if ln.strip()]
+              print("nm symbol count:", len(lines))
+              for ln in lines[:60]:
+                  print("  SYM:", ln)
 
-          tgt_app = find_app_dir("work/target/unpacked")
-          ref_app = find_app_dir("work/ref/unpacked")
-          assert tgt_app and ref_app, "missing .app bundle"
+              st = subprocess.run(["strings", "-n", "6", ng_dylib], capture_output=True, text=True).stdout
+              pat = re.compile(r"(ngp|netflix|login|sign|auth|token|access|session|membership|hook|patch|bypass)", re.IGNORECASE)
+              hits = [s.strip() for s in st.splitlines() if pat.search(s)]
+              print("interesting strings in NG.dylib:", len(hits))
+              for h in hits[:60]:
+                  print("  STR:", h[:140])
+          else:
+              print("NG.dylib not found")
 
-          print("TARGET_APP:", os.path.basename(tgt_app))
-          print("REF_APP:", os.path.basename(ref_app))
+          unity_bin = "work/target/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+          print("\n=== STORYTELLER UnityFramework NGP ACCESS/LOGIN SYMBOLS ===")
+          if os.path.isfile(unity_bin):
+              nm = subprocess.run(["llvm-nm", "-u", unity_bin], capture_output=True, text=True).stdout
+              pat2 = re.compile(r"(access|login|auth|profile|session|membership|player)", re.IGNORECASE)
+              hits = [ln.strip() for ln in nm.splitlines() if pat2.search(ln)]
+              print("undefined ngp/access/login symbols in UnityFramework:", len(hits))
+              for h in hits[:50]:
+                  print("  U_SYM:", h)
 
-          tgt_fws = sorted(os.path.basename(p) for p in glob.glob(os.path.join(tgt_app, "Frameworks", "*")))
-          ref_fws = sorted(os.path.basename(p) for p in glob.glob(os.path.join(ref_app, "Frameworks", "*")))
-          print("TARGET_FRAMEWORKS:", tgt_fws)
-          print("REF_FRAMEWORKS:", ref_fws)
-          print("ONLY_IN_REF_FRAMEWORKS:", sorted(set(ref_fws) - set(tgt_fws)))
-
-          pat = re.compile(r"(ngp_|NetflixGames|PlayerAccess|LoginMutation|AutoLogin|SSOLogin)", re.IGNORECASE)
-
-          for label, app_dir in (("TARGET", tgt_app), ("REF", ref_app)):
-              app_name = os.path.basename(app_dir)[:-4]
-              main_bin = os.path.join(app_dir, app_name)
-              print(f"\n=== {label} MAIN BINARY ({app_name}) NGP/LOGIN SYMBOLS ===")
-              if os.path.isfile(main_bin):
-                  nm = subprocess.run(["llvm-nm", "-n", main_bin], capture_output=True, text=True).stdout
-                  hits = [ln.strip() for ln in nm.splitlines() if pat.search(ln)]
-                  print("  matches:", len(hits))
-                  for h in hits[:40]:
-                      print("  ", h)
-              else:
-                  print("  main binary not found at", main_bin)
-
-              print(f"\n=== {label} OTHER FRAMEWORKS WITH NGP/LOGIN SYMBOLS ===")
-              for fw_dir in sorted(glob.glob(os.path.join(app_dir, "Frameworks", "*.framework"))):
-                  fw_name = os.path.basename(fw_dir)[:-10]
-                  if fw_name == "NetflixGames":
-                      continue
-                  bin_path = os.path.join(fw_dir, fw_name)
-                  if os.path.isfile(bin_path):
-                      nm = subprocess.run(["llvm-nm", "-n", bin_path], capture_output=True, text=True).stdout
-                      hits = [ln.strip() for ln in nm.splitlines() if pat.search(ln)]
-                      if hits:
-                          print(f"  {fw_name}: {len(hits)} matches")
-                          for h in hits[:15]:
-                              print("    ", h)
-
-          print("\nBUNDLE_DIFF_DONE=ok")
+          print("\nDEEP_DIFF_DONE=ok")
           PY
 
       - name: Upload compare report
