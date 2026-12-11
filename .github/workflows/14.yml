@@ -61,60 +61,52 @@ jobs:
           assert struct.unpack_from("<I", sl, 0)[0] == 0xFEEDFACF, "not arm64 Mach-O"
           open("work/ngp_arm64.bin", "wb").write(sl)
 
-          nm = subprocess.run(["llvm-nm", "-n", "work/ngp_arm64.bin"], capture_output=True, text=True).stdout
-          syms = []
-          for ln in nm.splitlines():
-              p = ln.split()
-              if len(p) >= 3 and p[1] in ("T", "t"):
-                  try:
-                      syms.append((int(p[0], 16), p[2]))
-                  except ValueError:
-                      pass
-          syms.sort()
+          # Parse __TEXT,__text bounds from Mach-O load commands
+          ncmds, = struct.unpack_from("<I", sl, 16)
+          off, sec = 32, None
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<II", sl, off)
+              if cmd == 0x19:
+                  nsects, = struct.unpack_from("<I", sl, off + 64)
+                  so = off + 72
+                  for _ in range(nsects):
+                      sectname = sl[so:so + 16].rstrip(b"\0").decode(errors="replace")
+                      segname = sl[so + 16:so + 32].rstrip(b"\0").decode(errors="replace")
+                      addr, size, foff = struct.unpack_from("<QQI", sl, so + 32)
+                      if segname == "__TEXT" and sectname == "__text":
+                          sec = (addr, size, foff)
+                      so += 80
+              off += cmdsize
+          assert sec, "no __TEXT,__text section"
+          sec_addr, sec_size, sec_foff = sec
+          print(f"__TEXT,__text addr={hex(sec_addr)} size={sec_size} foff={hex(sec_foff)}")
 
-          targets = [
-              "_ngp_access_set_event_callback",
-              "_ngp_request_player_access",
-              "PlayerAccessEventC7current",
-              "PlayerAccessInfoC16membershipStatus",
-          ]
-
-          for pat in targets:
-              matches = [(va, name) for va, name in syms if pat in name]
-              print(f"\n=== MATCHING {pat} ({len(matches)}) ===")
-              for va, name in matches[:3]:
-                  print(f"  va={hex(va)} sym={name}")
-                  # Dump 128 bytes of machine words starting at va in __TEXT (__text starts at va 0x4000 in typical slice)
-                  foff = va  # if vmaddr base is 0, va == file offset; verify via objdump below
-                  print("  first 32 bytes hex:", sl[foff:foff + 32].hex())
-
-          # Run llvm-objdump on small windows around known VAs
-          for label, va in [
-              ("_ngp_access_set_event_callback", 0x647e4),
-              ("_ngp_request_player_access", 0x64c30),
-              ("PlayerAccessEvent.current", 0x214558),
-              ("PlayerAccessInfo.membershipStatus", 0x214c14),
-          ]:
-              print(f"\n--- DISASM {label} @ {hex(va)} ---")
-              # Extract 160 bytes around va from slice
-              chunk = sl[va:va + 160]
-              open("work/chunk.bin", "wb").write(chunk)
-              dis = subprocess.run(
+          def disasm_range(label, va, span=128):
+              print(f"\n--- DISASM {label} @ {hex(va)} (+{span}B) ---")
+              foff = sec_foff + (va - sec_addr)
+              # Write raw instruction bytes to a temp flat binary and disassemble with --triple=aarch64-apple-ios
+              open("work/insns.bin", "wb").write(sl[foff:foff + span])
+              out = subprocess.run(
                   [
                       "llvm-objdump",
                       "-d",
-                      "--arch-name=aarch64",
-                      "--adjust-vma=" + str(va),
-                      "work/chunk.bin",
+                      "--triple=aarch64-apple-ios",
+                      "--adjust-vma=" + hex(va),
+                      "work/insns.bin",
                   ],
                   capture_output=True,
                   text=True,
               ).stdout
-              lines = [l for l in dis.splitlines() if ":" in l]
-              for l in lines[:35]:
-                  print(" ", l)
+              for ln in out.splitlines():
+                  if "\t" in ln or ":" in ln:
+                      print(" ", ln.strip())
 
-          print("\nINSPECT_14_DONE=ok")
+          disasm_range("_ngp_access_set_event_callback", 0x647e4, 144)
+          disasm_range("_ngp_request_player_access", 0x64c30, 144)
+          disasm_range("PlayerAccessEvent.current", 0x214558, 128)
+          disasm_range("PlayerAccessInfo.membershipStatus", 0x214c14, 96)
+
+          print("\nDISASM_14_DONE=ok")
           PY
 
       - name: Upload report_14
