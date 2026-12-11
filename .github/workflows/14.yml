@@ -1,0 +1,126 @@
+name: 14 - Inspect Storyteller access callback & event flow
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y llvm python3 unzip >/dev/null
+          command -v llvm-nm
+          command -v llvm-objdump
+
+      - name: Unpack Storyteller IPA from Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          exec > >(tee -a work/report_14.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
+          IPA=$(ls work/*.ipa 2>/dev/null | head -n 1)
+          [ -n "$IPA" ] || die "no .ipa found in Releases"
+          echo "IPA=$(basename "$IPA")"
+          unzip -o -q "$IPA" -d work/unpacked
+
+          FW="work/unpacked/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
+          [ -f "$FW" ] || die "NetflixGames framework not found"
+          echo "UNPACK_AND_LOCATE=ok"
+
+      - name: Disassemble callback, access, and event symbols
+        run: |
+          exec > >(tee -a work/report_14.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          python3 - <<'PY'
+          import struct, subprocess
+
+          fw = "work/unpacked/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
+          raw = open(fw, "rb").read()
+          magic, = struct.unpack_from(">I", raw, 0)
+          base, length = 0, len(raw)
+          if magic == 0xCAFEBABE:
+              nfat, = struct.unpack_from(">I", raw, 4)
+              for i in range(nfat):
+                  o = 8 + i * 20
+                  ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
+                  if ct == 0x0100000C:
+                      base, length = off, sz
+                      break
+          sl = raw[base:base + length]
+          assert struct.unpack_from("<I", sl, 0)[0] == 0xFEEDFACF, "not arm64 Mach-O"
+          open("work/ngp_arm64.bin", "wb").write(sl)
+
+          nm = subprocess.run(["llvm-nm", "-n", "work/ngp_arm64.bin"], capture_output=True, text=True).stdout
+          syms = []
+          for ln in nm.splitlines():
+              p = ln.split()
+              if len(p) >= 3 and p[1] in ("T", "t"):
+                  try:
+                      syms.append((int(p[0], 16), p[2]))
+                  except ValueError:
+                      pass
+          syms.sort()
+
+          targets = [
+              "_ngp_access_set_event_callback",
+              "_ngp_request_player_access",
+              "PlayerAccessEventC7current",
+              "PlayerAccessInfoC16membershipStatus",
+          ]
+
+          for pat in targets:
+              matches = [(va, name) for va, name in syms if pat in name]
+              print(f"\n=== MATCHING {pat} ({len(matches)}) ===")
+              for va, name in matches[:3]:
+                  print(f"  va={hex(va)} sym={name}")
+                  # Dump 128 bytes of machine words starting at va in __TEXT (__text starts at va 0x4000 in typical slice)
+                  foff = va  # if vmaddr base is 0, va == file offset; verify via objdump below
+                  print("  first 32 bytes hex:", sl[foff:foff + 32].hex())
+
+          # Run llvm-objdump on small windows around known VAs
+          for label, va in [
+              ("_ngp_access_set_event_callback", 0x647e4),
+              ("_ngp_request_player_access", 0x64c30),
+              ("PlayerAccessEvent.current", 0x214558),
+              ("PlayerAccessInfo.membershipStatus", 0x214c14),
+          ]:
+              print(f"\n--- DISASM {label} @ {hex(va)} ---")
+              # Extract 160 bytes around va from slice
+              chunk = sl[va:va + 160]
+              open("work/chunk.bin", "wb").write(chunk)
+              dis = subprocess.run(
+                  [
+                      "llvm-objdump",
+                      "-d",
+                      "--arch-name=aarch64",
+                      "--adjust-vma=" + str(va),
+                      "work/chunk.bin",
+                  ],
+                  capture_output=True,
+                  text=True,
+              ).stdout
+              lines = [l for l in dis.splitlines() if ":" in l]
+              for l in lines[:35]:
+                  print(" ", l)
+
+          print("\nINSPECT_14_DONE=ok")
+          PY
+
+      - name: Upload report_14
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report_14
+          path: work/report_14.txt
+          retention-days: 7
