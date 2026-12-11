@@ -1,0 +1,114 @@
+name: 21 - Test patch PlayerAccessInfo.membershipStatus
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y python3 unzip zip >/dev/null
+
+      - name: Unpack Storyteller IPA from Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work/out
+          exec > >(tee -a work/patch_report.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
+          IPA=$(ls work/*.ipa 2>/dev/null | grep -v "_patched.ipa" | head -n 1)
+          [ -n "$IPA" ] || die "no base .ipa found in Releases"
+          echo "BASE_IPA=$(basename "$IPA")"
+          unzip -o -q "$IPA" -d work/unpacked
+
+          FW="work/unpacked/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
+          [ -f "$FW" ] || die "NetflixGames binary not found"
+          echo "UNPACK_OK=1"
+
+      - name: Apply in-place arm64 patch at 0x214c14
+        run: |
+          exec > >(tee -a work/patch_report.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          python3 - <<'PY'
+          import struct
+
+          fw_path = "work/unpacked/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
+          data = bytearray(open(fw_path, "rb").read())
+
+          magic, = struct.unpack_from(">I", data, 0)
+          slice_off, slice_len = 0, len(data)
+          if magic == 0xCAFEBABE:
+              nfat, = struct.unpack_from(">I", data, 4)
+              found = False
+              for i in range(nfat):
+                  o = 8 + i * 20
+                  cputype, cpusubtype, off, size, align = struct.unpack_from(">IIIII", data, o)
+                  if cputype == 0x0100000C:  # CPU_TYPE_ARM64
+                      slice_off, slice_len = off, size
+                      found = True
+                      break
+              assert found, "arm64 slice not found in fat binary"
+
+          assert struct.unpack_from("<I", data, slice_off)[0] == 0xFEEDFACF, "expected MH_MAGIC_64"
+
+          # Locate __TEXT,__text to map VA -> slice offset
+          ncmds, = struct.unpack_from("<I", data, slice_off + 16)
+          off = slice_off + 32
+          text_vmaddr = text_fileoff = None
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<II", data, off)
+              if cmd == 0x19:  # LC_SEGMENT_64
+                  segname = bytes(data[off + 8:off + 24]).rstrip(b"\x00").decode(errors="replace")
+                  vmaddr, vmsize, fileoff, filesize, maxprot, initprot, nsects, flags = struct.unpack_from(
+                      "<QQQQIIII", data, off + 24
+                  )
+                  sect_off = off + 72
+                  for _ in range(nsects):
+                      sectname = bytes(data[sect_off:sect_off + 16]).rstrip(b"\x00").decode(errors="replace")
+                      s_segname = bytes(data[sect_off + 16:sect_off + 32]).rstrip(b"\x00").decode(errors="replace")
+                      s_addr, s_size, s_foff = struct.unpack_from("<QQI", data, sect_off + 32)
+                      if s_segname == "__TEXT" and sectname == "__text":
+                          text_vmaddr, text_fileoff = s_addr, s_foff
+                      sect_off += 80
+              off += cmdsize
+
+          assert text_vmaddr is not None and text_fileoff is not None, "__TEXT,__text not found"
+
+          target_va = 0x214c14
+          patch_pos = slice_off + text_fileoff + (target_va - text_vmaddr)
+          before = bytes(data[patch_pos:patch_pos + 8]).hex()
+
+          # mov w0, #0x3 ; ret
+          stub = struct.pack("<II", 0x52800060, 0xD65F03C0)
+          data[patch_pos:patch_pos + 8] = stub
+          after = bytes(data[patch_pos:patch_pos + 8]).hex()
+
+          open(fw_path, "wb").write(data)
+          print(f"PATCH_VA={hex(target_va)} FILE_POS={hex(patch_pos)} BEFORE={before} AFTER={after}")
+          print("PATCH_APPLIED=ok")
+          PY
+
+          (cd work/unpacked && zip -qr ../out/Storyteller_1.9.9_patch21.ipa Payload)
+          ls -lh work/out/Storyteller_1.9.9_patch21.ipa
+          echo "PACKAGE_DONE=ok"
+
+      - name: Upload patched IPA and report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: storyteller-patch21
+          path: |
+            work/out/Storyteller_1.9.9_patch21.ipa
+            work/patch_report.txt
+          retention-days: 7
