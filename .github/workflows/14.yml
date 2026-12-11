@@ -61,50 +61,29 @@ jobs:
           assert struct.unpack_from("<I", sl, 0)[0] == 0xFEEDFACF, "not arm64 Mach-O"
           open("work/ngp_arm64.bin", "wb").write(sl)
 
-          # Parse __TEXT,__text bounds from Mach-O load commands
-          ncmds, = struct.unpack_from("<I", sl, 16)
-          off, sec = 32, None
-          for _ in range(ncmds):
-              cmd, cmdsize = struct.unpack_from("<II", sl, off)
-              if cmd == 0x19:
-                  nsects, = struct.unpack_from("<I", sl, off + 64)
-                  so = off + 72
-                  for _ in range(nsects):
-                      sectname = sl[so:so + 16].rstrip(b"\0").decode(errors="replace")
-                      segname = sl[so + 16:so + 32].rstrip(b"\0").decode(errors="replace")
-                      addr, size, foff = struct.unpack_from("<QQI", sl, so + 32)
-                      if segname == "__TEXT" and sectname == "__text":
-                          sec = (addr, size, foff)
-                      so += 80
-              off += cmdsize
-          assert sec, "no __TEXT,__text section"
-          sec_addr, sec_size, sec_foff = sec
-          print(f"__TEXT,__text addr={hex(sec_addr)} size={sec_size} foff={hex(sec_foff)}")
-
-          def disasm_range(label, va, span=128):
+          def disasm_va(label, va, span=128):
               print(f"\n--- DISASM {label} @ {hex(va)} (+{span}B) ---")
-              foff = sec_foff + (va - sec_addr)
-              # Write raw instruction bytes to a temp flat binary and disassemble with --triple=aarch64-apple-ios
-              open("work/insns.bin", "wb").write(sl[foff:foff + span])
               out = subprocess.run(
                   [
                       "llvm-objdump",
                       "-d",
-                      "--triple=aarch64-apple-ios",
-                      "--adjust-vma=" + hex(va),
-                      "work/insns.bin",
+                      "--start-address=" + hex(va),
+                      "--stop-address=" + hex(va + span),
+                      "work/ngp_arm64.bin",
                   ],
                   capture_output=True,
                   text=True,
-              ).stdout
-              for ln in out.splitlines():
-                  if "\t" in ln or ":" in ln:
-                      print(" ", ln.strip())
+              )
+              text = out.stdout + out.stderr
+              for ln in text.splitlines():
+                  s = ln.strip()
+                  if s and not s.startswith("work/ngp_arm64.bin:") and not s.startswith("file format"):
+                      print(" ", s)
 
-          disasm_range("_ngp_access_set_event_callback", 0x647e4, 144)
-          disasm_range("_ngp_request_player_access", 0x64c30, 144)
-          disasm_range("PlayerAccessEvent.current", 0x214558, 128)
-          disasm_range("PlayerAccessInfo.membershipStatus", 0x214c14, 96)
+          disasm_va("_ngp_access_set_event_callback", 0x647e4, 144)
+          disasm_va("_ngp_request_player_access", 0x64c30, 144)
+          disasm_va("PlayerAccessEvent.current", 0x214558, 128)
+          disasm_va("PlayerAccessInfo.membershipStatus", 0x214c14, 96)
 
           print("\nDISASM_14_DONE=ok")
           PY
