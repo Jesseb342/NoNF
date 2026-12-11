@@ -1,0 +1,94 @@
+name: 19 - Inspect PlayerAccessEvent helper blocks around 0x7de78 and 0x7e03c
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y llvm python3 unzip >/dev/null
+          command -v llvm-objdump
+
+      - name: Unpack Storyteller IPA from Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          exec > >(tee -a work/report_19.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
+          IPA=$(ls work/*.ipa 2>/dev/null | head -n 1)
+          [ -n "$IPA" ] || die "no .ipa found in Releases"
+          echo "IPA=$(basename "$IPA")"
+          unzip -o -q "$IPA" -d work/unpacked
+
+          FW="work/unpacked/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
+          [ -f "$FW" ] || die "NetflixGames framework not found"
+          echo "UNPACK_AND_LOCATE=ok"
+
+      - name: Disassemble 0x7de78 and 0x7e03c ranges
+        run: |
+          exec > >(tee -a work/report_19.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          python3 - <<'PY'
+          import struct, subprocess
+
+          fw = "work/unpacked/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
+          raw = open(fw, "rb").read()
+          magic, = struct.unpack_from(">I", raw, 0)
+          base, length = 0, len(raw)
+          if magic == 0xCAFEBABE:
+              nfat, = struct.unpack_from(">I", raw, 4)
+              for i in range(nfat):
+                  o = 8 + i * 20
+                  ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
+                  if ct == 0x0100000C:
+                      base, length = off, sz
+                      break
+          sl = raw[base:base + length]
+          assert struct.unpack_from("<I", sl, 0)[0] == 0xFEEDFACF, "not arm64 Mach-O"
+          open("work/ngp_arm64.bin", "wb").write(sl)
+
+          def disasm_va(label, va, span=160):
+              print(f"\n--- DISASM {label} @ {hex(va)} (+{span}B) ---")
+              out = subprocess.run(
+                  [
+                      "llvm-objdump",
+                      "-d",
+                      "--start-address=" + hex(va),
+                      "--stop-address=" + hex(va + span),
+                      "work/ngp_arm64.bin",
+                  ],
+                  capture_output=True,
+                  text=True,
+              )
+              for ln in (out.stdout + out.stderr).splitlines():
+                  s = ln.strip()
+                  if s and not s.startswith("work/ngp_arm64.bin:") and not s.startswith("file format"):
+                      print(" ", s)
+
+          disasm_va("event_block_0x7de78", 0x7de78, 160)
+          disasm_va("event_block_0x7deb4", 0x7deb4, 160)
+          disasm_va("event_target_0x7e03c", 0x7e03c, 128)
+
+          print("\nINSPECT_19_DONE=ok")
+          PY
+
+      - name: Upload report_19
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report_19
+          path: work/report_19.txt
+          retention-days: 7
