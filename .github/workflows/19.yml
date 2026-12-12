@@ -1,4 +1,4 @@
-name: 27 - Search UnityFramework for Netflix and NGP symbols or strings
+name: 28 - Find UnityFramework references to access callback and auth code
 
 on:
   workflow_dispatch:
@@ -16,15 +16,15 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y binutils llvm python3 unzip >/dev/null
-          command -v strings
           command -v llvm-nm
+          command -v llvm-objdump
 
       - name: Unpack Storyteller IPA from Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p work
-          exec > >(tee -a work/report_27.txt) 2>&1
+          exec > >(tee -a work/report_28.txt) 2>&1
           die() { echo "FAIL: $*"; exit 1; }
 
           gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
@@ -37,42 +37,49 @@ jobs:
           [ -f "$UFW" ] || die "UnityFramework binary not found"
           echo "UNPACK_AND_LOCATE=ok"
 
-      - name: Search UnityFramework for Netflix and NGP references
+      - name: Locate references to access callback and auth code in UnityFramework
         run: |
-          exec > >(tee -a work/report_27.txt) 2>&1
+          exec > >(tee -a work/report_28.txt) 2>&1
           die() { echo "FAIL: $*"; exit 1; }
 
           python3 - <<'PY'
-          import subprocess, re
+          import struct, subprocess
 
           ufw = "work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
-          pat = re.compile(r"(netflix|_ngp_|ngp_|playeraccess|membershipstatus)", re.IGNORECASE)
+          raw = open(ufw, "rb").read()
+          magic, = struct.unpack_from(">I", raw, 0)
+          base, length = 0, len(raw)
+          if magic == 0xCAFEBABE:
+              nfat, = struct.unpack_from(">I", raw, 4)
+              for i in range(nfat):
+                  o = 8 + i * 20
+                  ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
+                  if ct == 0x0100000C:
+                      base, length = off, sz
+                      break
+          sl = raw[base:base + length]
+          assert struct.unpack_from("<I", sl, 0)[0] == 0xFEEDFACF, "not arm64 Mach-O"
+          open("work/ufw_arm64.bin", "wb").write(sl)
 
-          nm_out = subprocess.run(["llvm-nm", "-u", ufw], capture_output=True, text=True, errors="replace").stdout
-          undef_hits = sorted({ln.strip() for ln in nm_out.splitlines() if pat.search(ln)})
-          print(f"UNDEF_SYM_COUNT={len(undef_hits)}")
-          for s in undef_hits[:120]:
-              print(" ", s)
+          out = subprocess.run(
+              ["llvm-objdump", "-d", "--no-show-raw-insn", "work/ufw_arm64.bin"],
+              capture_output=True,
+              text=True,
+              errors="replace",
+          ).stdout
 
-          str_out = subprocess.run(["strings", "-n", "5", ufw], capture_output=True, text=True, errors="replace").stdout
-          str_hits = []
-          seen = set()
-          for ln in str_out.splitlines():
-              s = ln.strip()
-              if s and pat.search(s) and s not in seen:
-                  seen.add(s)
-                  str_hits.append(s)
-          print(f"STR_HIT_COUNT={len(str_hits)}")
-          for s in str_hits[:120]:
-              print(" ", s)
-
-          print("INSPECT_27_DONE=ok")
+          targets = ("_ngp_access_set_event_callback", "_ngp_access_get_player_authorization_code")
+          hits = [ln.strip() for ln in out.splitlines() if any(t in ln for t in targets)]
+          print(f"REF_HIT_COUNT={len(hits)}")
+          for ln in hits[:100]:
+              print(" ", ln)
+          print("INSPECT_28_DONE=ok")
           PY
 
-      - name: Upload report_27
+      - name: Upload report_28
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: report_27
-          path: work/report_27.txt
+          name: report_28
+          path: work/report_28.txt
           retention-days: 7
