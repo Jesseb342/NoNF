@@ -1,0 +1,410 @@
+name: 28 - Complete UnityFramework caller, slot, fixup, and context trace
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y binutils llvm python3 unzip >/dev/null
+          command -v llvm-objdump
+
+      - name: Unpack Storyteller IPA from Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          exec > >(tee -a work/report_28.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
+          IPA=$(ls work/*.ipa 2>/dev/null | grep -v "_patched.ipa" | head -n 1)
+          [ -n "$IPA" ] || die "no base .ipa found in Releases"
+          echo "IPA=$(basename "$IPA")"
+          unzip -o -q "$IPA" -d work/unpacked
+
+          UFW="work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+          [ -f "$UFW" ] || die "UnityFramework binary not found"
+          echo "UNPACK_AND_LOCATE=ok"
+
+      - name: Full UnityFramework symbol, slot, chained fixup, and caller trace
+        run: |
+          exec > >(tee -a work/report_28.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          python3 - <<'PY'
+          import re, struct, subprocess
+
+          ufw = "work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+          raw = open(ufw, "rb").read()
+          magic, = struct.unpack_from(">I", raw, 0)
+          base, length = 0, len(raw)
+          if magic == 0xCAFEBABE:
+              nfat, = struct.unpack_from(">I", raw, 4)
+              for i in range(nfat):
+                  o = 8 + i * 20
+                  ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
+                  if ct == 0x0100000C:
+                      base, length = off, sz
+                      break
+          sl = raw[base:base + length]
+          mh_magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, _ = struct.unpack_from("<IIIIIIII", sl, 0)
+          assert mh_magic == 0xFEEDFACF, "not arm64 Mach-O"
+          open("work/ufw_arm64.bin", "wb").write(sl)
+
+          LC_SEGMENT_64 = 0x19
+          LC_SYMTAB = 0x02
+          LC_DYSYMTAB = 0x0B
+          LC_DYLD_INFO = 0x22
+          LC_DYLD_INFO_ONLY = 0x80000022
+          LC_DYLD_EXPORTS_TRIE = 0x80000033
+          LC_DYLD_CHAINED_FIXUPS = 0x80000034
+          S_NON_LAZY_SYMBOL_POINTERS = 0x06
+          S_LAZY_SYMBOL_POINTERS = 0x07
+          S_SYMBOL_STUBS = 0x08
+          INDIRECT_SYMBOL_LOCAL = 0x80000000
+          INDIRECT_SYMBOL_ABS = 0x40000000
+
+          DYLD_CHAINED_PTR_ARM64E = 1
+          DYLD_CHAINED_PTR_ARM64E_USERLAND = 2
+          DYLD_CHAINED_PTR_64 = 6
+          DYLD_CHAINED_PTR_64_OFFSET = 7
+          DYLD_CHAINED_PTR_ARM64E_KERNEL = 7
+          DYLD_CHAINED_PTR_ARM64E_USERLAND24 = 12
+
+          segments = []
+          sections = []
+          symoff = nsyms = stroff = strsize = 0
+          indirectsymoff = nindirectsyms = 0
+          bind_off = bind_size = lazy_bind_off = lazy_bind_size = 0
+          chained_off = chained_size = 0
+          exports_off = exports_size = 0
+
+          pos = 32
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<II", sl, pos)
+              if cmd == LC_SEGMENT_64:
+                  segname = sl[pos + 8:pos + 24].rstrip(b"\x00").decode("utf-8", "replace")
+                  vmaddr, vmsize, fileoff, filesize, maxprot, initprot, nsects, sflags = struct.unpack_from("<QQQQIIII", sl, pos + 24)
+                  segments.append({
+                      "segname": segname,
+                      "vmaddr": vmaddr,
+                      "vmsize": vmsize,
+                      "fileoff": fileoff,
+                      "filesize": filesize,
+                  })
+                  spos = pos + 72
+                  for _ in range(nsects):
+                      sectname = sl[spos:spos + 16].rstrip(b"\x00").decode("utf-8", "replace")
+                      s_segname = sl[spos + 16:spos + 32].rstrip(b"\x00").decode("utf-8", "replace")
+                      addr, size, offset, align, reloff, nreloc, sec_flags, reserved1, reserved2, _ = struct.unpack_from("<QQIIIIIIII", sl, spos + 32)
+                      sections.append({
+                          "sectname": sectname,
+                          "segname": s_segname or segname,
+                          "addr": addr,
+                          "size": size,
+                          "offset": offset,
+                          "flags": sec_flags,
+                          "reserved1": reserved1,
+                          "reserved2": reserved2,
+                      })
+                      spos += 80
+              elif cmd == LC_SYMTAB:
+                  symoff, nsyms, stroff, strsize = struct.unpack_from("<IIII", sl, pos + 8)
+              elif cmd == LC_DYSYMTAB:
+                  indirectsymoff, nindirectsyms = struct.unpack_from("<II", sl, pos + 56)
+              elif cmd in (LC_DYLD_INFO, LC_DYLD_INFO_ONLY):
+                  _, _, bind_off, bind_size, lazy_bind_off, lazy_bind_size = struct.unpack_from("<IIIIII", sl, pos + 8)
+              elif cmd == LC_DYLD_CHAINED_FIXUPS:
+                  chained_off, chained_size = struct.unpack_from("<II", sl, pos + 8)
+              elif cmd == LC_DYLD_EXPORTS_TRIE:
+                  exports_off, exports_size = struct.unpack_from("<II", sl, pos + 8)
+              pos += cmdsize
+
+          def fileoff_to_vmaddr(foff):
+              for seg in segments:
+                  if seg["fileoff"] <= foff < seg["fileoff"] + seg["filesize"]:
+                      return seg["vmaddr"] + (foff - seg["fileoff"])
+              return None
+
+          strtab = sl[stroff:stroff + strsize]
+          sym_names = []
+          for i in range(nsyms):
+              n_strx, _, _, _, _ = struct.unpack_from("<IBBHQ", sl, symoff + i * 16)
+              end = strtab.find(b"\x00", n_strx)
+              name = strtab[n_strx:end if end != -1 else len(strtab)].decode("utf-8", "replace")
+              sym_names.append(name)
+
+          extra_ngp = sorted({
+              n for n in sym_names
+              if n.startswith("_ngp_") and any(k in n for k in ("access", "auth", "profile", "ui", "login", "session", "entitlement"))
+          })
+          print(f"EXTRA_NGP_AUTH_UI_SYMS={','.join(extra_ngp) if extra_ngp else 'none'}")
+
+          indirect_table = list(struct.unpack_from(f"<{nindirectsyms}I", sl, indirectsymoff)) if nindirectsyms else []
+
+          primary_targets = (
+              "_ngp_access_set_event_callback",
+              "_ngp_access_get_player_authorization_code",
+              "_ngp_request_player_access",
+              "_ngp_show_netflix_access_ui_if_necessary",
+              "_ngp_profiles_get_current_profile",
+          )
+          all_targets = tuple(dict.fromkeys(list(primary_targets) + extra_ngp))
+
+          out = subprocess.run(
+              ["llvm-objdump", "-d", "--no-show-raw-insn", "work/ufw_arm64.bin"],
+              capture_output=True,
+              text=True,
+              errors="replace",
+          ).stdout
+          dlines = [ln.rstrip() for ln in out.splitlines()]
+          slines = [ln.strip() for ln in dlines]
+
+          disasm_total = 0
+          for sym in all_targets:
+              sym_hits = [ln for ln in slines if sym in ln]
+              disasm_total += len(sym_hits)
+              print(f"COUNT_{sym}={len(sym_hits)}")
+              for ln in sym_hits[:40]:
+                  print(" ", ln)
+          print(f"DISASM_SYM_HIT_COUNT={disasm_total}")
+
+          mapped_addrs = {}
+          for sec in sections:
+              stype = sec["flags"] & 0xFF
+              if stype in (S_SYMBOL_STUBS, S_LAZY_SYMBOL_POINTERS, S_NON_LAZY_SYMBOL_POINTERS):
+                  default_stride = 12 if stype == S_SYMBOL_STUBS else 8
+                  stride = sec["reserved2"] or default_stride
+                  count = sec["size"] // stride if stride else 0
+                  start_idx = sec["reserved1"]
+                  for j in range(count):
+                      idx_pos = start_idx + j
+                      if idx_pos >= len(indirect_table):
+                          continue
+                      sym_idx = indirect_table[idx_pos]
+                      if sym_idx & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS):
+                          continue
+                      if sym_idx >= len(sym_names):
+                          continue
+                      sname = sym_names[sym_idx]
+                      slot_addr = sec["addr"] + j * stride
+                      if sname in all_targets:
+                          print(f"MAP {sname} sec={sec['sectname']} ind_idx={idx_pos} sym_idx={sym_idx} addr={hex(slot_addr)}")
+                          mapped_addrs[slot_addr] = (sname, sec["sectname"])
+
+          print(f"MAPPED_SLOT_COUNT={len(mapped_addrs)}")
+          for sym in all_targets:
+              items = [f"{sec}:{hex(a)}" for a, (s, sec) in mapped_addrs.items() if s == sym]
+              print(f"SLOTS_{sym}={','.join(items) if items else 'none'}")
+
+          print(f"CHAINED_FIXUPS_CMD=off={hex(chained_off)},size={chained_size}")
+          print(f"EXPORTS_TRIE_CMD=off={hex(exports_off)},size={exports_size}")
+          print(f"DYLD_INFO_CMD=bind_off={hex(bind_off)},bind_size={bind_size},lazy_off={hex(lazy_bind_off)},lazy_size={lazy_bind_size}")
+
+          fixup_target_count = 0
+          matched_import_indices = {}
+          if chained_off and chained_size and chained_off + 28 <= len(sl):
+              fix_ver, starts_offset, imports_offset, symbols_offset, imports_count, imports_format, symbols_format = struct.unpack_from("<IIIIIII", sl, chained_off)
+              print(f"CHAINED_HDR ver={fix_ver} starts_off={starts_offset} imports_off={imports_offset} syms_off={symbols_offset} imports_cnt={imports_count} imp_fmt={imports_format}")
+              imp_base = chained_off + imports_offset
+              sym_base = chained_off + symbols_offset
+              entry_size = {1: 4, 2: 8, 3: 16}.get(imports_format)
+              if entry_size and imp_base + imports_count * entry_size <= len(sl):
+                  for i in range(imports_count):
+                      off_i = imp_base + i * entry_size
+                      addend = 0
+                      if imports_format == 1:
+                          raw_imp, = struct.unpack_from("<I", sl, off_i)
+                          lib_ord = raw_imp & 0xFF
+                          weak_im = (raw_imp >> 8) & 1
+                          name_off = (raw_imp >> 9) & 0x7FFFFF
+                      elif imports_format == 2:
+                          raw_imp, addend = struct.unpack_from("<Iq", sl, off_i)
+                          lib_ord = raw_imp & 0xFF
+                          weak_im = (raw_imp >> 8) & 1
+                          name_off = (raw_imp >> 9) & 0x7FFFFF
+                      else:
+                          raw_imp, addend = struct.unpack_from("<Qq", sl, off_i)
+                          lib_ord = raw_imp & 0xFFFF
+                          weak_im = (raw_imp >> 16) & 1
+                          name_off = (raw_imp >> 32) & 0xFFFFFFFF
+                      p = sym_base + name_off
+                      end = sl.find(b"\x00", p)
+                      nm = sl[p:end if end != -1 else len(sl)].decode("utf-8", "replace")
+                      if nm in all_targets:
+                          matched_import_indices[i] = nm
+                          print(f"CHAINED_IMPORT fmt={imports_format} idx={i} lib={lib_ord} weak={weak_im} addend={addend} name={nm}")
+
+              if starts_offset and chained_off + starts_offset + 4 <= len(sl) and matched_import_indices:
+                  starts_base = chained_off + starts_offset
+                  seg_count, = struct.unpack_from("<I", sl, starts_base)
+                  print(f"CHAINED_STARTS seg_count={seg_count}")
+                  sample_heads = []
+                  for s_idx in range(seg_count):
+                      seg_info_off, = struct.unpack_from("<I", sl, starts_base + 4 + s_idx * 4)
+                      if seg_info_off == 0:
+                          continue
+                      p_seg = starts_base + seg_info_off
+                      if p_seg + 24 > len(sl):
+                          continue
+                      seg_info_size, page_size, ptr_format, seg_offset, max_valid_ptr, page_count = struct.unpack_from("<IHHQIH", sl, p_seg)
+                      page_starts_off = p_seg + 24
+                      if page_starts_off + page_count * 2 > len(sl):
+                          continue
+                      page_starts = struct.unpack_from(f"<{page_count}H", sl, page_starts_off)
+                      active_pages = sum(1 for ps in page_starts if ps != 0xFFFF)
+                      print(f"CHAINED_SEG seg_idx={s_idx} ptr_fmt={ptr_format} page_size={hex(page_size)} seg_off={hex(seg_offset)} pages={page_count} active={active_pages}")
+                      for pg_i, p_start in enumerate(page_starts):
+                          if p_start == 0xFFFF:
+                              continue
+                          cur_foff = seg_offset + pg_i * page_size + p_start
+                          if len(sample_heads) < 20 and cur_foff + 8 <= len(sl):
+                              hv, = struct.unpack_from("<Q", sl, cur_foff)
+                              sample_heads.append(f"seg{s_idx}:pg{pg_i}@foff={hex(cur_foff)}={hex(hv)}")
+                          visited = set()
+                          while cur_foff and cur_foff not in visited and cur_foff + 8 <= len(sl):
+                              visited.add(cur_foff)
+                              raw_val, = struct.unpack_from("<Q", sl, cur_foff)
+                              if ptr_format in (DYLD_CHAINED_PTR_ARM64E, DYLD_CHAINED_PTR_ARM64E_USERLAND, DYLD_CHAINED_PTR_ARM64E_KERNEL, DYLD_CHAINED_PTR_ARM64E_USERLAND24):
+                                  is_bind = (raw_val >> 62) & 1
+                                  if ptr_format == DYLD_CHAINED_PTR_ARM64E_USERLAND24:
+                                      imp_ordinal = raw_val & 0xFFFFFF
+                                      next_delta = ((raw_val >> 51) & 0x7FF) * 4
+                                  else:
+                                      imp_ordinal = raw_val & 0xFFFF
+                                      next_delta = ((raw_val >> 51) & 0x7FF) * 8
+                                  if is_bind and imp_ordinal in matched_import_indices:
+                                      sym_nm = matched_import_indices[imp_ordinal]
+                                      vm_a = fileoff_to_vmaddr(cur_foff)
+                                      fixup_target_count += 1
+                                      print(f"FIXUP_TARGET sym={sym_nm} imp_idx={imp_ordinal} foff={hex(cur_foff)} vmaddr={hex(vm_a) if vm_a else 'none'}")
+                                      if vm_a is not None:
+                                          mapped_addrs[vm_a] = (sym_nm, f"chained_seg{s_idx}")
+                              else:
+                                  is_bind = (raw_val >> 63) & 1
+                                  imp_ordinal = raw_val & 0xFFFFFF
+                                  next_delta = ((raw_val >> 51) & 0x3FFF) * 4
+                                  if is_bind and imp_ordinal in matched_import_indices:
+                                      sym_nm = matched_import_indices[imp_ordinal]
+                                      vm_a = fileoff_to_vmaddr(cur_foff)
+                                      fixup_target_count += 1
+                                      print(f"FIXUP_TARGET sym={sym_nm} imp_idx={imp_ordinal} foff={hex(cur_foff)} vmaddr={hex(vm_a) if vm_a else 'none'}")
+                                      if vm_a is not None:
+                                          mapped_addrs[vm_a] = (sym_nm, f"chained_seg{s_idx}")
+                              if next_delta == 0:
+                                  break
+                              cur_foff += next_delta
+                  print(f"FIXUP_TARGET_COUNT={fixup_target_count}")
+                  if fixup_target_count == 0 and sample_heads:
+                      print("SAMPLE_CHAIN_HEADS=" + " | ".join(sample_heads))
+
+          dyld_out = subprocess.run(
+              ["llvm-objdump", "--bind", "--lazy-bind", "--exports-trie", "--reloc", "work/ufw_arm64.bin"],
+              capture_output=True,
+              text=True,
+              errors="replace",
+          ).stdout
+          dyld_hits = [ln.strip() for ln in dyld_out.splitlines() if any(t in ln for t in all_targets)]
+          print(f"DYLD_TABLE_HIT_COUNT={len(dyld_hits)}")
+          for ln in dyld_hits[:100]:
+              print(" ", ln)
+
+          hex_re = re.compile(r"0x[0-9a-fA-F]+")
+          adrp_re = re.compile(r"^\s*([0-9a-fA-F]+):\s*adrp\s+([xw]\d+),\s*(.+)$")
+          add_re = re.compile(r"^\s*([0-9a-fA-F]+):\s*add\s+([xw]\d+),\s*([xw]\d+),\s*#?(-?0x[0-9a-fA-F]+|-?\d+)")
+          ldr_re = re.compile(r"^\s*([0-9a-fA-F]+):\s*(?:ldr|ldrsw)\s+([xwqd]\d+),\s*\[\s*([xw]\d+)(?:\s*,\s*#?(-?0x[0-9a-fA-F]+|-?\d+))?\s*\]")
+
+          def parse_imm(tok):
+              if tok is None:
+                  return 0
+              tok = tok.strip()
+              return int(tok, 16) if tok.lower().startswith(("0x", "-0x")) else int(tok, 10)
+
+          def norm_reg(r):
+              return "x" + r[1:] if r else ""
+
+          reg_pages = {}
+          caller_count = 0
+          shown_windows = set()
+
+          def record_hit(idx, line_str, sym, sec, target_addr, kind):
+              global caller_count
+              caller_count += 1
+              print(f"CALLER_{sym}[{sec}]({kind} {hex(target_addr)}): {line_str}")
+              w_key = (sym, max(0, idx - 10), min(len(dlines), idx + 15))
+              if w_key not in shown_windows and len(shown_windows) < 40:
+                  shown_windows.add(w_key)
+                  print(f"--- CONTEXT {sym} ({sec} {hex(target_addr)}) ---")
+                  for c_ln in dlines[w_key[1]:w_key[2]]:
+                      print(" ", c_ln)
+
+          for idx, ln in enumerate(dlines):
+              s = ln.strip()
+              if ":" not in s:
+                  continue
+              after_colon = s.split(":", 1)[1]
+
+              direct_vals = {int(tok, 16) for tok in hex_re.findall(after_colon)}
+              matched_direct = False
+              for v in direct_vals:
+                  if v in mapped_addrs:
+                      sym, sec = mapped_addrs[v]
+                      record_hit(idx, s, sym, sec, v, "direct")
+                      matched_direct = True
+
+              m_adrp = adrp_re.match(s)
+              if m_adrp:
+                  _, dst_r, rest = m_adrp.groups()
+                  page_matches = [int(tok, 16) for tok in hex_re.findall(rest)]
+                  if page_matches:
+                      reg_pages[norm_reg(dst_r)] = page_matches[-1]
+                  continue
+
+              m_add = add_re.match(s)
+              if m_add:
+                  _, dst_r, src_r, imm_tok = m_add.groups()
+                  sr = norm_reg(src_r)
+                  dr = norm_reg(dst_r)
+                  if sr in reg_pages:
+                      eff = reg_pages[sr] + parse_imm(imm_tok)
+                      reg_pages[dr] = eff
+                      if eff in mapped_addrs and not matched_direct:
+                          sym, sec = mapped_addrs[eff]
+                          record_hit(idx, s, sym, sec, eff, "adrp+add")
+                  continue
+
+              m_ldr = ldr_re.match(s)
+              if m_ldr:
+                  _, dst_r, base_r, imm_tok = m_ldr.groups()
+                  br = norm_reg(base_r)
+                  dr = norm_reg(dst_r)
+                  if br in reg_pages:
+                      eff = reg_pages[br] + parse_imm(imm_tok)
+                      if eff in mapped_addrs and not matched_direct:
+                          sym, sec = mapped_addrs[eff]
+                          record_hit(idx, s, sym, sec, eff, "adrp+ldr")
+                      reg_pages.pop(dr, None)
+                  elif dr in reg_pages:
+                      reg_pages.pop(dr, None)
+
+          print(f"CALLER_HIT_COUNT={caller_count}")
+          print("INSPECT_28_DONE=ok")
+          PY
+
+      - name: Upload report_28
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report_28
+          path: work/report_28.txt
+          retention-days: 7
