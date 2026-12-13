@@ -1,0 +1,186 @@
+name: 33 - Map all 57 _ngp_* symbols with bit-63 GOT check
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y binutils llvm python3 unzip >/dev/null
+          command -v llvm-objdump
+
+      - name: Unpack Storyteller IPA from Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          exec > >(tee -a work/report_33.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
+          IPA=$(ls work/*.ipa 2>/dev/null | grep -v "_patched.ipa" | head -n 1)
+          [ -n "$IPA" ] || die "no base .ipa found in Releases"
+          echo "IPA=$(basename "$IPA")"
+          unzip -o -q "$IPA" -d work/unpacked
+
+          UFW="work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+          [ -f "$UFW" ] || die "UnityFramework binary not found"
+          echo "UNPACK_AND_LOCATE=ok"
+
+      - name: Map _ngp_* ordinals to __DATA_CONST,__got and __TEXT,__stubs
+        run: |
+          exec > >(tee -a work/report_33.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          python3 - <<'PY'
+          import struct
+
+          ufw = "work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+          raw = open(ufw, "rb").read()
+          magic, = struct.unpack_from(">I", raw, 0)
+          base, length = 0, len(raw)
+          if magic == 0xCAFEBABE:
+              nfat, = struct.unpack_from(">I", raw, 4)
+              for i in range(nfat):
+                  o = 8 + i * 20
+                  ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
+                  if ct == 0x0100000C:
+                      base, length = off, sz
+                      break
+          sl = raw[base:base + length]
+          mh_magic, = struct.unpack_from("<I", sl, 0)
+          assert mh_magic == 0xFEEDFACF, "not arm64 Mach-O"
+
+          LC_SEGMENT_64 = 0x19
+          LC_DYLD_CHAINED_FIXUPS = 0x80000034
+          sections = []
+          chained_off = chained_size = 0
+          pos = 32
+          ncmds, = struct.unpack_from("<I", sl, 16)
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<II", sl, pos)
+              if cmd == LC_SEGMENT_64:
+                  segname = sl[pos + 8:pos + 24].rstrip(b"\x00").decode("utf-8", "replace")
+                  nsects, = struct.unpack_from("<I", sl, pos + 64)
+                  s_pos = pos + 72
+                  for _ in range(nsects):
+                      sectname = sl[s_pos:s_pos + 16].rstrip(b"\x00").decode("utf-8", "replace")
+                      s_vmaddr, s_vmsize, s_off = struct.unpack_from("<QQI", sl, s_pos + 32)
+                      sections.append({
+                          "seg": segname,
+                          "sect": sectname,
+                          "vmaddr": s_vmaddr,
+                          "vmsize": s_vmsize,
+                          "off": s_off,
+                      })
+                      s_pos += 80
+              elif cmd == LC_DYLD_CHAINED_FIXUPS:
+                  chained_off, chained_size = struct.unpack_from("<II", sl, pos + 8)
+              pos += cmdsize
+
+          def vm_to_foff(vm):
+              for sc in sections:
+                  if sc["vmaddr"] <= vm < sc["vmaddr"] + sc["vmsize"]:
+                      return sc["off"] + (vm - sc["vmaddr"])
+              return None
+
+          ord_to_sym = {}
+          if chained_off and chained_size and chained_off + 28 <= len(sl):
+              fix_ver, starts_offset, imports_offset, symbols_offset, imports_count, imports_format, _ = struct.unpack_from("<IIIIIII", sl, chained_off)
+              sym_base = chained_off + symbols_offset
+              imp_base = chained_off + imports_offset
+              if imports_format == 1 and imp_base + imports_count * 4 <= len(sl):
+                  for i in range(imports_count):
+                      raw_imp, = struct.unpack_from("<I", sl, imp_base + i * 4)
+                      name_off = (raw_imp >> 9) & 0x7FFFFF
+                      p = sym_base + name_off
+                      end = sl.find(b"\x00", p)
+                      s_name = sl[p:end if end != -1 else len(sl)].decode("utf-8", "replace")
+                      if "_ngp_" in s_name:
+                          ord_to_sym[i] = s_name
+
+          got_sec = next((s for s in sections if s["seg"] == "__DATA_CONST" and s["sect"] == "__got"), None)
+          got_start = got_sec["vmaddr"] if got_sec else 0x42e4000
+          got_end = (got_sec["vmaddr"] + got_sec["vmsize"]) if got_sec else 0x42e5000
+
+          ord_to_got = {}
+          for vm in range(got_start, got_end, 8):
+              foff = vm_to_foff(vm)
+              if foff is None or foff + 8 > len(sl):
+                  continue
+              qv, = struct.unpack_from("<Q", sl, foff)
+              # Accept bit-63 or bit-62 bind flag in arm64e chained records
+              is_bind = (((qv >> 63) & 1) == 1) or (((qv >> 62) & 1) == 1)
+              ordinal_16 = qv & 0xFFFF
+              ordinal_24 = qv & 0xFFFFFF
+              matched = None
+              if is_bind and ordinal_16 in ord_to_sym:
+                  matched = ordinal_16
+              elif is_bind and ordinal_24 in ord_to_sym:
+                  matched = ordinal_24
+              if matched is not None:
+                  ord_to_got[matched] = (vm, foff, qv)
+
+          stub_sec = next((s for s in sections if s["seg"] == "__TEXT" and s["sect"] == "__stubs"), None)
+          s_start = stub_sec["vmaddr"] if stub_sec else 0x3af5000
+          s_end = (stub_sec["vmaddr"] + stub_sec["vmsize"]) if stub_sec else 0x3af8000
+
+          got_to_stub = {}
+          for vm in range(s_start, s_end - 8, 4):
+              foff = vm_to_foff(vm)
+              if foff is None or foff + 12 > len(sl):
+                  continue
+              w0, w1, w2 = struct.unpack_from("<III", sl, foff)
+              if w2 != 0xD61F0200:
+                  continue
+              if (w1 & 0xFFC003FF) != 0xF9400210:
+                  continue
+              if (w0 & 0x9F00001F) != 0x90000010:
+                  continue
+              immhi = (w0 >> 5) & 0x7FFFF
+              immlo = (w0 >> 29) & 0x3
+              imm21 = (immhi << 2) | immlo
+              if imm21 & (1 << 20):
+                  imm21 -= (1 << 21)
+              page_base = (vm & ~0xFFF) + (imm21 << 12)
+              scaled_imm = (w1 >> 10) & 0xFFF
+              target_got = page_base + (scaled_imm * 8)
+              got_to_stub[target_got] = (vm, foff, sl[foff:foff + 12].hex())
+
+          print(f"NGP_CHAINED_IMPORTS={len(ord_to_sym)}")
+          print(f"MATCHED_GOT_COUNT={len(ord_to_got)}")
+          print(f"FULL_MAP_COUNT={sum(1 for o in ord_to_got if ord_to_got[o][0] in got_to_stub)}")
+
+          for o_idx in sorted(ord_to_sym):
+              sym = ord_to_sym[o_idx]
+              g_info = ord_to_got.get(o_idx)
+              if not g_info:
+                  print(f"SYMBOL_MAP sym={sym} ord={o_idx} stub_vm=none got_vm=none")
+                  continue
+              g_vm, g_foff, g_qv = g_info
+              st_info = got_to_stub.get(g_vm)
+              if st_info:
+                  st_vm, st_foff, st_hex = st_info
+                  print(f"SYMBOL_MAP sym={sym} ord={o_idx} stub_vm={hex(st_vm)} stub_foff={hex(st_foff)} got_vm={hex(g_vm)} got_foff={hex(g_foff)} stub_hex={st_hex}")
+              else:
+                  print(f"SYMBOL_MAP sym={sym} ord={o_idx} stub_vm=none got_vm={hex(g_vm)} got_foff={hex(g_foff)}")
+
+          print("INSPECT_33_DONE=ok")
+          PY
+
+      - name: Upload report_33
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report_33
+          path: work/report_33.txt
+          retention-days: 7
