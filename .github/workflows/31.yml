@@ -1,0 +1,104 @@
+name: 31 - Find UnityFramework callers of key il2cpp wrappers
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y binutils llvm python3 unzip >/dev/null
+          command -v llvm-objdump
+
+      - name: Unpack Storyteller IPA from Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          exec > >(tee -a work/report_31.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
+          IPA=$(ls work/*.ipa 2>/dev/null | grep -v "_patched.ipa" | head -n 1)
+          [ -n "$IPA" ] || die "no base .ipa found in Releases"
+          echo "IPA=$(basename "$IPA")"
+          unzip -o -q "$IPA" -d work/unpacked
+
+          UFW="work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+          [ -f "$UFW" ] || die "UnityFramework binary not found"
+          echo "UNPACK_AND_LOCATE=ok"
+
+      - name: Search UnityFramework disassembly for bl/b callers
+        run: |
+          exec > >(tee -a work/report_31.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          python3 - <<'PY'
+          import re, struct, subprocess
+
+          ufw = "work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+          raw = open(ufw, "rb").read()
+          magic, = struct.unpack_from(">I", raw, 0)
+          base, length = 0, len(raw)
+          if magic == 0xCAFEBABE:
+              nfat, = struct.unpack_from(">I", raw, 4)
+              for i in range(nfat):
+                  o = 8 + i * 20
+                  ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
+                  if ct == 0x0100000C:
+                      base, length = off, sz
+                      break
+          sl = raw[base:base + length]
+          mh_magic, = struct.unpack_from("<I", sl, 0)
+          assert mh_magic == 0xFEEDFACF, "not arm64 Mach-O"
+          open("work/ufw_arm64.bin", "wb").write(sl)
+
+          out = subprocess.run(
+              ["llvm-objdump", "-d", "--no-show-raw-insn", "work/ufw_arm64.bin"],
+              capture_output=True,
+              text=True,
+              errors="replace",
+          ).stdout
+          lines = [ln.rstrip() for ln in out.splitlines()]
+
+          insn_re = re.compile(r"^\s*([0-9a-fA-F]+):\s+((?:bl|b(?:\.[a-z]+)?))\s+0x([0-9a-fA-F]+)(.*)$")
+          targets = {0x2da1658, 0x2da1650, 0x2da1654, 0x2d9c73c}
+          hits = []
+
+          for idx, ln in enumerate(lines):
+              m = insn_re.match(ln)
+              if not m:
+                  continue
+              caller_addr = int(m.group(1), 16)
+              op = m.group(2)
+              dest_addr = int(m.group(3), 16)
+              if dest_addr in targets:
+                  hits.append((idx, caller_addr, op, dest_addr))
+
+          print(f"CALLER_HIT_COUNT={len(hits)}")
+          for idx, caller_addr, op, dest_addr in hits:
+              print(f"=== CALLER {hex(caller_addr)} op={op} -> target={hex(dest_addr)} ===")
+              lo = max(0, idx - 12)
+              hi = min(len(lines), idx + 13)
+              for j in range(lo, hi):
+                  mark = ">>>" if j == idx else "   "
+                  print(f"{mark} {lines[j]}")
+
+          print("INSPECT_31_DONE=ok")
+          PY
+
+      - name: Upload report_31
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report_31
+          path: work/report_31.txt
+          retention-days: 7
