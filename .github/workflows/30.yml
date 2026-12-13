@@ -1,0 +1,175 @@
+name: 30 - Dump UnityFramework stub bytes, disassembly, and GOT slots
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y binutils llvm python3 unzip >/dev/null
+          command -v llvm-objdump
+
+      - name: Unpack Storyteller IPA from Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          exec > >(tee -a work/report_30.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
+          IPA=$(ls work/*.ipa 2>/dev/null | grep -v "_patched.ipa" | head -n 1)
+          [ -n "$IPA" ] || die "no base .ipa found in Releases"
+          echo "IPA=$(basename "$IPA")"
+          unzip -o -q "$IPA" -d work/unpacked
+
+          UFW="work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+          [ -f "$UFW" ] || die "UnityFramework binary not found"
+          echo "UNPACK_AND_LOCATE=ok"
+
+      - name: Dump stub and GOT hex bytes and disassembly
+        run: |
+          exec > >(tee -a work/report_30.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          python3 - <<'PY'
+          import re, struct, subprocess
+
+          ufw = "work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+          raw = open(ufw, "rb").read()
+          magic, = struct.unpack_from(">I", raw, 0)
+          base, length = 0, len(raw)
+          if magic == 0xCAFEBABE:
+              nfat, = struct.unpack_from(">I", raw, 4)
+              for i in range(nfat):
+                  o = 8 + i * 20
+                  ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
+                  if ct == 0x0100000C:
+                      base, length = off, sz
+                      break
+          sl = raw[base:base + length]
+          mh_magic, = struct.unpack_from("<I", sl, 0)
+          assert mh_magic == 0xFEEDFACF, "not arm64 Mach-O"
+          open("work/ufw_arm64.bin", "wb").write(sl)
+
+          LC_SEGMENT_64 = 0x19
+          sections = []
+          pos = 32
+          ncmds, = struct.unpack_from("<I", sl, 16)
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<II", sl, pos)
+              if cmd == LC_SEGMENT_64:
+                  segname = sl[pos + 8:pos + 24].rstrip(b"\x00").decode("utf-8", "replace")
+                  nsects, = struct.unpack_from("<I", sl, pos + 64)
+                  s_pos = pos + 72
+                  for _ in range(nsects):
+                      sectname = sl[s_pos:s_pos + 16].rstrip(b"\x00").decode("utf-8", "replace")
+                      s_vmaddr, s_vmsize, s_off = struct.unpack_from("<QQI", sl, s_pos + 32)
+                      sections.append({
+                          "seg": segname,
+                          "sect": sectname,
+                          "vmaddr": s_vmaddr,
+                          "vmsize": s_vmsize,
+                          "off": s_off,
+                      })
+                      s_pos += 80
+              pos += cmdsize
+
+          def vm_to_foff(vm):
+              for sc in sections:
+                  if sc["vmaddr"] <= vm < sc["vmaddr"] + sc["vmsize"]:
+                      return sc["off"] + (vm - sc["vmaddr"]), f"{sc['seg']},{sc['sect']}"
+              return None, "unmapped"
+
+          out = subprocess.run(
+              ["llvm-objdump", "-d", "--show-raw-insn", "work/ufw_arm64.bin"],
+              capture_output=True,
+              text=True,
+              errors="replace",
+          ).stdout
+          insn_re = re.compile(r"^\s*([0-9a-fA-F]+):\s+((?:[0-9a-fA-F]{2}\s+)+)(.*)$")
+          dasm_by_addr = {}
+          for ln in out.splitlines():
+              m = insn_re.match(ln)
+              if m:
+                  a = int(m.group(1), 16)
+                  hex_bytes = "".join(m.group(2).split()).lower()
+                  asm_txt = m.group(3).strip()
+                  dasm_by_addr[a] = (hex_bytes, asm_txt, ln.rstrip())
+
+          stub_start = 0x3af6da8
+          stub_end = 0x3af6f8c
+          print(f"=== STUBS {hex(stub_start)}..{hex(stub_end)} ===")
+          got_targets = []
+          for vm in range(stub_start, stub_end + 4, 4):
+              foff, loc = vm_to_foff(vm)
+              raw_b = sl[foff:foff + 8].hex() if foff is not None and foff + 8 <= len(sl) else ""
+              raw_w = sl[foff:foff + 4].hex() if foff is not None and foff + 4 <= len(sl) else ""
+              d_hex, d_asm, d_line = dasm_by_addr.get(vm, ("", "", ""))
+              print(f"STUB vm={hex(vm)} foff={hex(foff) if foff is not None else 'none'} loc={loc} word={raw_w} dasm_hex={d_hex} asm={d_asm!r} line={d_line!r}")
+
+          # Also inspect every 12-byte stub slot at 4-byte granularity from 0x3af6da8..0x3af6f8c
+          # and compute adrp/add/ldr effective addresses for each instruction in range
+          adrp_re = re.compile(r"^adrp\s+(x\d+),\s*0x([0-9a-fA-F]+)")
+          add_re = re.compile(r"^add\s+(x\d+),\s*(x\d+),\s*#0x([0-9a-fA-F]+)")
+          ldr_re = re.compile(r"^ldr\s+(x\d+),\s*\[(x\d+)(?:,\s*#0x([0-9a-fA-F]+))?\]")
+          reg_pages = {}
+          reg_addrs = {}
+          print("=== STUB_RESOLVED_EA ===")
+          for vm in range(stub_start, stub_end + 12, 4):
+              _, d_asm, _ = dasm_by_addr.get(vm, ("", "", ""))
+              m_adrp = adrp_re.match(d_asm)
+              m_add = add_re.match(d_asm)
+              m_ldr = ldr_re.match(d_asm)
+              if m_adrp:
+                  r = m_adrp.group(1)
+                  pg = int(m_adrp.group(2), 16)
+                  reg_pages[r] = pg
+                  reg_addrs[r] = pg
+              elif m_add:
+                  dst, src, imm = m_add.group(1), m_add.group(2), int(m_add.group(3), 16)
+                  if src in reg_addrs:
+                      reg_addrs[dst] = reg_addrs[src] + imm
+                      print(f"EA_ADD vm={hex(vm)} reg={dst} -> {hex(reg_addrs[dst])}")
+              elif m_ldr:
+                  dst, src, imm_s = m_ldr.group(1), m_ldr.group(2), m_ldr.group(3)
+                  imm = int(imm_s, 16) if imm_s else 0
+                  if src in reg_addrs:
+                      ea = reg_addrs[src] + imm
+                      got_targets.append((vm, dst, ea))
+                      print(f"EA_LDR vm={hex(vm)} {dst}=[{src}+0x{imm:x}] -> ea={hex(ea)}")
+
+          print("=== GOT_SLOTS_RANGE_0x42e4c30..0x42e4d88 ===")
+          seen_got = set()
+          for vm in range(0x42e4c30, 0x42e4d90, 8):
+              seen_got.add(vm)
+              foff, loc = vm_to_foff(vm)
+              val, = struct.unpack_from("<Q", sl, foff) if foff is not None and foff + 8 <= len(sl) else (0,)
+              print(f"GOT vm={hex(vm)} foff={hex(foff) if foff is not None else 'none'} loc={loc} qword={hex(val)} bytes={sl[foff:foff+8].hex() if foff is not None and foff+8<=len(sl) else ''}")
+
+          print("=== GOT_SLOTS_FROM_STUB_LDR ===")
+          for svm, dst, ea in got_targets:
+              if ea not in seen_got:
+                  foff, loc = vm_to_foff(ea)
+                  val, = struct.unpack_from("<Q", sl, foff) if foff is not None and foff + 8 <= len(sl) else (0,)
+                  print(f"STUB_GOT vm={hex(ea)} from_stub={hex(svm)} reg={dst} foff={hex(foff) if foff is not None else 'none'} loc={loc} qword={hex(val)} bytes={sl[foff:foff+8].hex() if foff is not None and foff+8<=len(sl) else ''}")
+
+          print("INSPECT_30_DONE=ok")
+          PY
+
+      - name: Upload report_30
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report_30
+          path: work/report_30.txt
+          retention-days: 7
