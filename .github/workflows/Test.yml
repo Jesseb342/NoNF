@@ -1,0 +1,114 @@
+name: 36 - Combine workflow 34 and 35 NGP stub patches into one IPA
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  patch_and_package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y python3 unzip zip >/dev/null
+
+      - name: Unpack Storyteller IPA from Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          exec > >(tee -a work/report_36.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
+          IPA=$(ls work/*.ipa 2>/dev/null | grep -v "_patched.ipa" | head -n 1)
+          [ -n "$IPA" ] || die "no base .ipa found in Releases"
+          echo "IPA=$(basename "$IPA")"
+          unzip -o -q "$IPA" -d work/unpacked
+
+          UFW="work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+          [ -f "$UFW" ] || die "UnityFramework binary not found"
+          echo "UNPACK_AND_LOCATE=ok"
+
+      - name: Apply combined workflow 34 and 35 stub patches
+        run: |
+          exec > >(tee -a work/report_36.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          python3 - <<'PY'
+          import struct
+
+          ufw_path = "work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+          raw = bytearray(open(ufw_path, "rb").read())
+          magic, = struct.unpack_from(">I", raw, 0)
+          base, length = 0, len(raw)
+          if magic == 0xCAFEBABE:
+              nfat, = struct.unpack_from(">I", raw, 4)
+              for i in range(nfat):
+                  o = 8 + i * 20
+                  ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
+                  if ct == 0x0100000C:
+                      base, length = off, sz
+                      break
+
+          mh_magic, = struct.unpack_from("<I", raw, base)
+          assert mh_magic == 0xFEEDFACF, "not arm64 Mach-O"
+
+          # mov w0, #0x0 (0x52800000), mov x0, #0x0 (0xd2800000), ret (0xd65f03c0), nop (0xd503201f)
+          patch_w0_zero = struct.pack("<III", 0x52800000, 0xD65F03C0, 0xD503201F)
+          patch_x0_zero = struct.pack("<III", 0xD2800000, 0xD65F03C0, 0xD503201F)
+
+          patches = [
+              # Workflow 34 access gate and UI stubs
+              ("_ngp_request_player_access", 430, 0x3af6f70, bytes.fromhex("703f00d010ba46f900021fd6"), patch_w0_zero),
+              ("_ngp_show_netflix_access_ui_if_necessary", 432, 0x3af6f88, bytes.fromhex("703f00d010c246f900021fd6"), patch_w0_zero),
+              # Workflow 35 access and profile stubs
+              ("_ngp_access_set_event_callback", 392, 0x3af6da8, bytes.fromhex("703f00d0102246f900021fd6"), patch_w0_zero),
+              ("_ngp_access_show_netflix_button", 393, 0x3af6db4, bytes.fromhex("703f00d0102646f900021fd6"), patch_w0_zero),
+              ("_ngp_access_show_parental_gate_modal", 394, 0x3af6dc0, bytes.fromhex("703f00d0102a46f900021fd6"), patch_w0_zero),
+              ("_ngp_profiles_get_current_profile", 423, 0x3af6f1c, bytes.fromhex("703f00d0109e46f900021fd6"), patch_x0_zero),
+              ("_ngp_profiles_get_profiles", 426, 0x3af6f40, bytes.fromhex("703f00d010aa46f900021fd6"), patch_x0_zero),
+              ("_ngp_profiles_set_event_callback", 428, 0x3af6f58, bytes.fromhex("703f00d010b246f900021fd6"), patch_w0_zero),
+          ]
+
+          for sym, ordinal, stub_foff, expected_orig, new_bytes in patches:
+              abs_off = base + stub_foff
+              assert abs_off + 12 <= len(raw), f"offset out of range for {sym}"
+              before = bytes(raw[abs_off:abs_off + 12])
+              print(f"BEFORE sym={sym} ord={ordinal} stub_foff={hex(stub_foff)} abs_off={hex(abs_off)} hex={before.hex()}")
+              if before != expected_orig:
+                  raise SystemExit(f"FAIL: unexpected bytes at {sym} ({hex(abs_off)}): got {before.hex()}, expected {expected_orig.hex()}")
+              raw[abs_off:abs_off + 12] = new_bytes
+              after = bytes(raw[abs_off:abs_off + 12])
+              print(f"AFTER  sym={sym} ord={ordinal} stub_foff={hex(stub_foff)} abs_off={hex(abs_off)} hex={after.hex()}")
+
+          open(ufw_path, "wb").write(raw)
+          print(f"PATCH_36_COUNT={len(patches)}")
+          print("PATCH_36_DONE=ok")
+          PY
+
+      - name: Package combined test IPA
+        run: |
+          exec > >(tee -a work/report_36.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          OUT_IPA="work/Storyteller-1.9.9-ngp_combined_patched.ipa"
+          (cd work/unpacked && zip -r -q "../../$OUT_IPA" Payload)
+          [ -f "$OUT_IPA" ] || die "failed to create combined patched IPA"
+          ls -lh "$OUT_IPA"
+          echo "PACKAGE_IPA_DONE=ok"
+
+      - name: Upload report_36 and combined patched IPA
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report_36
+          path: |
+            work/report_36.txt
+            work/Storyteller-1.9.9-ngp_combined_patched.ipa
+          retention-days: 7
