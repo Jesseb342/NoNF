@@ -1,0 +1,217 @@
+name: 29 - Disassemble full UnityFramework caller functions and fixup slots
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y binutils llvm python3 unzip >/dev/null
+          command -v llvm-objdump
+
+      - name: Unpack Storyteller IPA from Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          exec > >(tee -a work/report_29.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
+          IPA=$(ls work/*.ipa 2>/dev/null | grep -v "_patched.ipa" | head -n 1)
+          [ -n "$IPA" ] || die "no base .ipa found in Releases"
+          echo "IPA=$(basename "$IPA")"
+          unzip -o -q "$IPA" -d work/unpacked
+
+          UFW="work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+          [ -f "$UFW" ] || die "UnityFramework binary not found"
+          echo "UNPACK_AND_LOCATE=ok"
+
+      - name: Disassemble full functions around caller sites and resolve chained slots
+        run: |
+          exec > >(tee -a work/report_29.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          python3 - <<'PY'
+          import re, struct, subprocess
+
+          ufw = "work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+          raw = open(ufw, "rb").read()
+          magic, = struct.unpack_from(">I", raw, 0)
+          base, length = 0, len(raw)
+          if magic == 0xCAFEBABE:
+              nfat, = struct.unpack_from(">I", raw, 4)
+              for i in range(nfat):
+                  o = 8 + i * 20
+                  ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
+                  if ct == 0x0100000C:
+                      base, length = off, sz
+                      break
+          sl = raw[base:base + length]
+          mh_magic, = struct.unpack_from("<I", sl, 0)
+          assert mh_magic == 0xFEEDFACF, "not arm64 Mach-O"
+          open("work/ufw_arm64.bin", "wb").write(sl)
+
+          out = subprocess.run(
+              ["llvm-objdump", "-d", "--no-show-raw-insn", "work/ufw_arm64.bin"],
+              capture_output=True,
+              text=True,
+              errors="replace",
+          ).stdout
+          dlines = [ln.rstrip() for ln in out.splitlines()]
+
+          insn_re = re.compile(r"^\s*([0-9a-fA-F]+):\s*(.+)$")
+          parsed = []
+          addr_to_idx = {}
+          for idx, ln in enumerate(dlines):
+              m = insn_re.match(ln)
+              if m:
+                  a = int(m.group(1), 16)
+                  parsed.append((idx, a, m.group(2).strip(), ln))
+                  addr_to_idx[a] = idx
+              else:
+                  parsed.append((idx, None, "", ln))
+
+          focus_addrs = (0x2da1800, 0x2da1650, 0x2d9f54c, 0x2d9c884)
+          prolog_re = re.compile(r"^(?:stp|sub\s+sp|pacibsp)\b")
+
+          for target in focus_addrs:
+              print(f"=== FOCUS_TARGET {hex(target)} ===")
+              if target not in addr_to_idx:
+                  print(f"MISSING_ADDR {hex(target)}")
+                  continue
+              center = addr_to_idx[target]
+
+              # Walk backwards up to 160 instructions for a plausible function prologue or previous ret
+              start_idx = max(0, center - 120)
+              for i in range(center - 1, max(-1, center - 180), -1):
+                  _, a, asm_s, _ = parsed[i]
+                  if a is None:
+                      continue
+                  if asm_s == "ret" or asm_s.startswith("ret "):
+                      start_idx = min(center, i + 1)
+                      break
+                  if prolog_re.match(asm_s) and (center - i) >= 8:
+                      start_idx = i
+
+              # Walk forwards up to 220 instructions until next function prologue after a ret
+              end_idx = min(len(parsed), center + 160)
+              seen_ret = False
+              for i in range(center + 1, min(len(parsed), center + 260)):
+                  _, a, asm_s, _ = parsed[i]
+                  if a is None:
+                      continue
+                  if asm_s == "ret" or asm_s.startswith("ret "):
+                      seen_ret = True
+                      end_idx = min(len(parsed), i + 1)
+                      continue
+                  if seen_ret and prolog_re.match(asm_s):
+                      end_idx = i
+                      break
+
+              print(f"FUNC_WINDOW start={start_idx} end={end_idx} lines={end_idx - start_idx}")
+              for i in range(start_idx, end_idx):
+                  _, a, _, raw_ln = parsed[i]
+                  marker = ">>>" if a == target else "   "
+                  print(f"{marker} {raw_ln}")
+
+          # Also dump chained fixup slots for matched indices 390..394 and 423..432
+          LC_SEGMENT_64 = 0x19
+          LC_DYLD_CHAINED_FIXUPS = 0x80000034
+          DYLD_CHAINED_PTR_ARM64E = 1
+          DYLD_CHAINED_PTR_ARM64E_USERLAND = 2
+          DYLD_CHAINED_PTR_ARM64E_KERNEL = 7
+          DYLD_CHAINED_PTR_ARM64E_USERLAND24 = 12
+
+          segments = []
+          chained_off = chained_size = 0
+          pos = 32
+          ncmds, = struct.unpack_from("<I", sl, 16)
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<II", sl, pos)
+              if cmd == LC_SEGMENT_64:
+                  segname = sl[pos + 8:pos + 24].rstrip(b"\x00").decode("utf-8", "replace")
+                  vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", sl, pos + 24)
+                  segments.append({"segname": segname, "vmaddr": vmaddr, "filesize": filesize, "fileoff": fileoff})
+              elif cmd == LC_DYLD_CHAINED_FIXUPS:
+                  chained_off, chained_size = struct.unpack_from("<II", sl, pos + 8)
+              pos += cmdsize
+
+          def foff_to_vm(foff):
+              for seg in segments:
+                  if seg["fileoff"] <= foff < seg["fileoff"] + seg["filesize"]:
+                      return seg["vmaddr"] + (foff - seg["fileoff"])
+              return None
+
+          target_imp_idxs = {390, 391, 392, 393, 394, 423, 424, 425, 426, 427, 428, 429, 430, 432}
+          if chained_off and chained_size and chained_off + 28 <= len(sl):
+              fix_ver, starts_offset, imports_offset, symbols_offset, imports_count, imports_format, _ = struct.unpack_from("<IIIIIII", sl, chained_off)
+              sym_base = chained_off + symbols_offset
+              imp_base = chained_off + imports_offset
+              idx_to_name = {}
+              if imports_format == 1 and imp_base + imports_count * 4 <= len(sl):
+                  for i in target_imp_idxs:
+                      if i < imports_count:
+                          raw_imp, = struct.unpack_from("<I", sl, imp_base + i * 4)
+                          name_off = (raw_imp >> 9) & 0x7FFFFF
+                          p = sym_base + name_off
+                          end = sl.find(b"\x00", p)
+                          idx_to_name[i] = sl[p:end if end != -1 else len(sl)].decode("utf-8", "replace")
+
+              if starts_offset and chained_off + starts_offset + 4 <= len(sl) and idx_to_name:
+                  starts_base = chained_off + starts_offset
+                  seg_count, = struct.unpack_from("<I", sl, starts_base)
+                  found_slots = 0
+                  for s_idx in range(seg_count):
+                      seg_info_off, = struct.unpack_from("<I", sl, starts_base + 4 + s_idx * 4)
+                      if seg_info_off == 0:
+                          continue
+                      p_seg = starts_base + seg_info_off
+                      if p_seg + 24 > len(sl):
+                          continue
+                      _, page_size, ptr_format, seg_offset, _, page_count = struct.unpack_from("<IHHQIH", sl, p_seg)
+                      page_starts = struct.unpack_from(f"<{page_count}H", sl, p_seg + 24)
+                      for pg_i, p_start in enumerate(page_starts):
+                          if p_start == 0xFFFF:
+                              continue
+                          cur = seg_offset + pg_i * page_size + p_start
+                          visited = set()
+                          while cur and cur not in visited and cur + 8 <= len(sl):
+                              visited.add(cur)
+                              rv, = struct.unpack_from("<Q", sl, cur)
+                              if ptr_format in (DYLD_CHAINED_PTR_ARM64E, DYLD_CHAINED_PTR_ARM64E_USERLAND, DYLD_CHAINED_PTR_ARM64E_KERNEL, DYLD_CHAINED_PTR_ARM64E_USERLAND24):
+                                  is_bind = (rv >> 62) & 1
+                                  ordinal = (rv & 0xFFFFFF) if ptr_format == DYLD_CHAINED_PTR_ARM64E_USERLAND24 else (rv & 0xFFFF)
+                                  delta = (((rv >> 51) & 0x7FF) * (4 if ptr_format == DYLD_CHAINED_PTR_ARM64E_USERLAND24 else 8))
+                              else:
+                                  is_bind = (rv >> 63) & 1
+                                  ordinal = rv & 0xFFFFFF
+                                  delta = ((rv >> 51) & 0x3FFF) * 4
+                              if is_bind and ordinal in idx_to_name:
+                                  found_slots += 1
+                                  vm = foff_to_vm(cur)
+                                  print(f"CHAINED_SLOT sym={idx_to_name[ordinal]} ord={ordinal} seg={s_idx} foff={hex(cur)} vmaddr={hex(vm) if vm else 'none'} raw={hex(rv)}")
+                              if delta == 0:
+                                  break
+                              cur += delta
+                  print(f"CHAINED_SLOT_COUNT={found_slots}")
+
+          print("INSPECT_29_DONE=ok")
+          PY
+
+      - name: Upload report_29
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report_29
+          path: work/report_29.txt
+          retention-days: 7
