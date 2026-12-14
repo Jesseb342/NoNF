@@ -1,4 +1,4 @@
-name: 25 - Inspect environment getter and access UI gate
+name: 37 - Isolate access and UI stubs without zeroing profile getters
 
 on:
   workflow_dispatch:
@@ -8,22 +8,21 @@ defaults:
     shell: bash
 
 jobs:
-  inspect:
+  patch_and_package:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - name: Install tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y llvm python3 unzip >/dev/null
-          command -v llvm-objdump
+          sudo apt-get install -y python3 unzip zip >/dev/null
 
       - name: Unpack Storyteller IPA from Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p work
-          exec > >(tee -a work/report_25.txt) 2>&1
+          exec > >(tee -a work/report_37.txt) 2>&1
           die() { echo "FAIL: $*"; exit 1; }
 
           gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
@@ -32,20 +31,20 @@ jobs:
           echo "IPA=$(basename "$IPA")"
           unzip -o -q "$IPA" -d work/unpacked
 
-          FW="work/unpacked/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
-          [ -f "$FW" ] || die "NetflixGames framework not found"
+          UFW="work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+          [ -f "$UFW" ] || die "UnityFramework binary not found"
           echo "UNPACK_AND_LOCATE=ok"
 
-      - name: Disassemble 0x68200 and 0x64bbc
+      - name: Patch only the 4 access and UI stubs
         run: |
-          exec > >(tee -a work/report_25.txt) 2>&1
+          exec > >(tee -a work/report_37.txt) 2>&1
           die() { echo "FAIL: $*"; exit 1; }
 
           python3 - <<'PY'
-          import struct, subprocess
+          import struct
 
-          fw = "work/unpacked/Payload/Storyteller.app/Frameworks/NetflixGames.framework/NetflixGames"
-          raw = open(fw, "rb").read()
+          ufw_path = "work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+          raw = bytearray(open(ufw_path, "rb").read())
           magic, = struct.unpack_from(">I", raw, 0)
           base, length = 0, len(raw)
           if magic == 0xCAFEBABE:
@@ -56,38 +55,53 @@ jobs:
                   if ct == 0x0100000C:
                       base, length = off, sz
                       break
-          sl = raw[base:base + length]
-          assert struct.unpack_from("<I", sl, 0)[0] == 0xFEEDFACF, "not arm64 Mach-O"
-          open("work/ngp_arm64.bin", "wb").write(sl)
 
-          def disasm_va(label, va, span=144):
-              print(f"\n--- DISASM {label} @ {hex(va)} (+{span}B) ---")
-              out = subprocess.run(
-                  [
-                      "llvm-objdump",
-                      "-d",
-                      "--start-address=" + hex(va),
-                      "--stop-address=" + hex(va + span),
-                      "work/ngp_arm64.bin",
-                  ],
-                  capture_output=True,
-                  text=True,
-              )
-              for ln in (out.stdout + out.stderr).splitlines():
-                  s = ln.strip()
-                  if s and not s.startswith("work/ngp_arm64.bin:") and not s.startswith("file format"):
-                      print(" ", s)
+          mh_magic, = struct.unpack_from("<I", raw, base)
+          assert mh_magic == 0xFEEDFACF, "not arm64 Mach-O"
 
-          disasm_va("env_get_environment_0x68200", 0x68200, 144)
-          disasm_va("show_access_ui_0x64bbc", 0x64bbc, 128)
+          # mov w0, #0x0 (0x52800000) ; ret (0xd65f03c0) ; nop (0xd503201f)
+          patch_w0_zero = struct.pack("<III", 0x52800000, 0xD65F03C0, 0xD503201F)
 
-          print("\nINSPECT_25_DONE=ok")
+          patches = [
+              ("_ngp_request_player_access", 430, 0x3af6f70, bytes.fromhex("703f00d010ba46f900021fd6"), patch_w0_zero),
+              ("_ngp_show_netflix_access_ui_if_necessary", 432, 0x3af6f88, bytes.fromhex("703f00d010c246f900021fd6"), patch_w0_zero),
+              ("_ngp_access_show_netflix_button", 393, 0x3af6db4, bytes.fromhex("703f00d0102646f900021fd6"), patch_w0_zero),
+              ("_ngp_access_show_parental_gate_modal", 394, 0x3af6dc0, bytes.fromhex("703f00d0102a46f900021fd6"), patch_w0_zero),
+          ]
+
+          for sym, ordinal, stub_foff, expected_orig, new_bytes in patches:
+              abs_off = base + stub_foff
+              assert abs_off + 12 <= len(raw), f"offset out of range for {sym}"
+              before = bytes(raw[abs_off:abs_off + 12])
+              print(f"BEFORE sym={sym} ord={ordinal} stub_foff={hex(stub_foff)} abs_off={hex(abs_off)} hex={before.hex()}")
+              if before != expected_orig:
+                  raise SystemExit(f"FAIL: unexpected bytes at {sym} ({hex(abs_off)}): got {before.hex()}, expected {expected_orig.hex()}")
+              raw[abs_off:abs_off + 12] = new_bytes
+              after = bytes(raw[abs_off:abs_off + 12])
+              print(f"AFTER  sym={sym} ord={ordinal} stub_foff={hex(stub_foff)} abs_off={hex(abs_off)} hex={after.hex()}")
+
+          open(ufw_path, "wb").write(raw)
+          print(f"PATCH_37_COUNT={len(patches)}")
+          print("PATCH_37_DONE=ok")
           PY
 
-      - name: Upload report_25
+      - name: Package isolated test IPA
+        run: |
+          exec > >(tee -a work/report_37.txt) 2>&1
+          die() { echo "FAIL: $*"; exit 1; }
+
+          OUT_IPA="work/Storyteller-1.9.9-ngp_access_only_patched.ipa"
+          (cd work/unpacked && zip -r -q "../../$OUT_IPA" Payload)
+          [ -f "$OUT_IPA" ] || die "failed to create isolated patched IPA"
+          ls -lh "$OUT_IPA"
+          echo "PACKAGE_IPA_DONE=ok"
+
+      - name: Upload report_37 and isolated patched IPA
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: report_25
-          path: work/report_25.txt
+          name: report_37
+          path: |
+            work/report_37.txt
+            work/Storyteller-1.9.9-ngp_access_only_patched.ipa
           retention-days: 7
