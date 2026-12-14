@@ -1,4 +1,4 @@
-name: 37 - Isolate access and UI stubs without zeroing profile getters
+name: 38 - Inspect NGP wrapper/callbacks and build multi-variant test IPAs
 
 on:
   workflow_dispatch:
@@ -8,43 +8,48 @@ defaults:
     shell: bash
 
 jobs:
-  patch_and_package:
+  inspect_and_package:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Install tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y python3 unzip zip >/dev/null
+          sudo apt-get install -y binutils llvm python3 unzip zip >/dev/null
+          command -v llvm-objdump
 
       - name: Unpack Storyteller IPA from Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p work
-          exec > >(tee -a work/report_37.txt) 2>&1
+          mkdir -p work/work_ret1 work/work_ret1_auth work/work_cb
+          exec > >(tee -a work/report_38.txt) 2>&1
           die() { echo "FAIL: $*"; exit 1; }
 
           gh release download --repo "${{ github.repository }}" --pattern "*.ipa" --dir work
-          IPA=$(ls work/*.ipa 2>/dev/null | grep -v "_patched.ipa" | head -n 1)
+          IPA=$(ls work/*.ipa 2>/dev/null | grep -v "_patched.ipa" | grep -v -- "-ngp_" | head -n 1)
           [ -n "$IPA" ] || die "no base .ipa found in Releases"
           echo "IPA=$(basename "$IPA")"
-          unzip -o -q "$IPA" -d work/unpacked
 
+          unzip -o -q "$IPA" -d work/unpacked
           UFW="work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
           [ -f "$UFW" ] || die "UnityFramework binary not found"
-          echo "UNPACK_AND_LOCATE=ok"
 
-      - name: Patch only the 4 access and UI stubs
+          cp -a work/unpacked/. work/work_ret1/
+          cp -a work/unpacked/. work/work_ret1_auth/
+          cp -a work/unpacked/. work/work_cb/
+          echo "UNPACK_AND_CLONE=ok"
+
+      - name: Inspect Mach-O headers, wrapper, callbacks, and all 57 NGP symbols
         run: |
-          exec > >(tee -a work/report_37.txt) 2>&1
+          exec > >(tee -a work/report_38.txt) 2>&1
           die() { echo "FAIL: $*"; exit 1; }
 
           python3 - <<'PY'
-          import struct
+          import json, re, struct, subprocess
 
-          ufw_path = "work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
-          raw = bytearray(open(ufw_path, "rb").read())
+          ufw = "work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+          raw = open(ufw, "rb").read()
           magic, = struct.unpack_from(">I", raw, 0)
           base, length = 0, len(raw)
           if magic == 0xCAFEBABE:
@@ -55,53 +60,241 @@ jobs:
                   if ct == 0x0100000C:
                       base, length = off, sz
                       break
-
-          mh_magic, = struct.unpack_from("<I", raw, base)
+          sl = raw[base:base + length]
+          mh_magic, = struct.unpack_from("<I", sl, 0)
           assert mh_magic == 0xFEEDFACF, "not arm64 Mach-O"
+          open("work/ufw_arm64.bin", "wb").write(sl)
 
-          # mov w0, #0x0 (0x52800000) ; ret (0xd65f03c0) ; nop (0xd503201f)
-          patch_w0_zero = struct.pack("<III", 0x52800000, 0xD65F03C0, 0xD503201F)
+          LC_SEGMENT_64 = 0x19
+          LC_DYLD_CHAINED_FIXUPS = 0x80000034
+          sections = []
+          chained_off = chained_size = 0
+          pos = 32
+          ncmds, = struct.unpack_from("<I", sl, 16)
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<II", sl, pos)
+              if cmd == LC_SEGMENT_64:
+                  segname = sl[pos + 8:pos + 24].rstrip(b"\x00").decode("utf-8", "replace")
+                  nsects, = struct.unpack_from("<I", sl, pos + 64)
+                  s_pos = pos + 72
+                  for _ in range(nsects):
+                      sectname = sl[s_pos:s_pos + 16].rstrip(b"\x00").decode("utf-8", "replace")
+                      s_vmaddr, s_vmsize, s_off = struct.unpack_from("<QQI", sl, s_pos + 32)
+                      sections.append({
+                          "seg": segname, "sect": sectname,
+                          "vmaddr": s_vmaddr, "vmsize": s_vmsize, "off": s_off
+                      })
+                      s_pos += 80
+              elif cmd == LC_DYLD_CHAINED_FIXUPS:
+                  chained_off, chained_size = struct.unpack_from("<II", sl, pos + 8)
+              elif cmd == 0x1D:
+                  doff, dsize = struct.unpack_from("<II", sl, pos + 8)
+                  print(f"LC_CODE_SIGNATURE dataoff={hex(doff)} datasize={hex(dsize)} slice_len={hex(len(sl))}")
+              elif cmd == 0x2C:
+                  coff, csize, cryptid = struct.unpack_from("<III", sl, pos + 8)
+                  print(f"LC_ENCRYPTION_INFO_64 cryptoff={hex(coff)} cryptsize={hex(csize)} cryptid={cryptid}")
+              pos += cmdsize
 
-          patches = [
-              ("_ngp_request_player_access", 430, 0x3af6f70, bytes.fromhex("703f00d010ba46f900021fd6"), patch_w0_zero),
-              ("_ngp_show_netflix_access_ui_if_necessary", 432, 0x3af6f88, bytes.fromhex("703f00d010c246f900021fd6"), patch_w0_zero),
-              ("_ngp_access_show_netflix_button", 393, 0x3af6db4, bytes.fromhex("703f00d0102646f900021fd6"), patch_w0_zero),
-              ("_ngp_access_show_parental_gate_modal", 394, 0x3af6dc0, bytes.fromhex("703f00d0102a46f900021fd6"), patch_w0_zero),
-          ]
+          def vm_to_foff(vm):
+              for sc in sections:
+                  if sc["vmaddr"] <= vm < sc["vmaddr"] + sc["vmsize"]:
+                      return sc["off"] + (vm - sc["vmaddr"])
+              return None
 
-          for sym, ordinal, stub_foff, expected_orig, new_bytes in patches:
-              abs_off = base + stub_foff
-              assert abs_off + 12 <= len(raw), f"offset out of range for {sym}"
-              before = bytes(raw[abs_off:abs_off + 12])
-              print(f"BEFORE sym={sym} ord={ordinal} stub_foff={hex(stub_foff)} abs_off={hex(abs_off)} hex={before.hex()}")
-              if before != expected_orig:
-                  raise SystemExit(f"FAIL: unexpected bytes at {sym} ({hex(abs_off)}): got {before.hex()}, expected {expected_orig.hex()}")
-              raw[abs_off:abs_off + 12] = new_bytes
-              after = bytes(raw[abs_off:abs_off + 12])
-              print(f"AFTER  sym={sym} ord={ordinal} stub_foff={hex(stub_foff)} abs_off={hex(abs_off)} hex={after.hex()}")
+          ord_to_sym = {}
+          if chained_off and chained_size and chained_off + 28 <= len(sl):
+              _, _, imports_offset, symbols_offset, imports_count, imports_format, _ = struct.unpack_from("<IIIIIII", sl, chained_off)
+              sym_base = chained_off + symbols_offset
+              imp_base = chained_off + imports_offset
+              if imports_format == 1 and imp_base + imports_count * 4 <= len(sl):
+                  for i in range(imports_count):
+                      raw_imp, = struct.unpack_from("<I", sl, imp_base + i * 4)
+                      name_off = (raw_imp >> 9) & 0x7FFFFF
+                      p = sym_base + name_off
+                      end = sl.find(b"\x00", p)
+                      s_name = sl[p:end if end != -1 else len(sl)].decode("utf-8", "replace")
+                      if "_ngp_" in s_name:
+                          ord_to_sym[i] = s_name
 
-          open(ufw_path, "wb").write(raw)
-          print(f"PATCH_37_COUNT={len(patches)}")
-          print("PATCH_37_DONE=ok")
+          got_sec = next((s for s in sections if s["seg"] == "__DATA_CONST" and s["sect"] == "__got"), None)
+          got_start = got_sec["vmaddr"] if got_sec else 0x42e4000
+          got_end = (got_sec["vmaddr"] + got_sec["vmsize"]) if got_sec else 0x42e5000
+          ord_to_got = {}
+          for vm in range(got_start, got_end, 8):
+              foff = vm_to_foff(vm)
+              if foff is None or foff + 8 > len(sl):
+                  continue
+              qv, = struct.unpack_from("<Q", sl, foff)
+              is_bind = (((qv >> 63) & 1) == 1) or (((qv >> 62) & 1) == 1)
+              for mask in (0xFFFF, 0xFFFFFF):
+                  o_cand = qv & mask
+                  if is_bind and o_cand in ord_to_sym:
+                      ord_to_got[o_cand] = (vm, foff)
+                      break
+
+          stub_sec = next((s for s in sections if s["seg"] == "__TEXT" and s["sect"] == "__stubs"), None)
+          s_start = stub_sec["vmaddr"] if stub_sec else 0x3af5000
+          s_end = (stub_sec["vmaddr"] + stub_sec["vmsize"]) if stub_sec else 0x3af8000
+          got_to_stub = {}
+          for vm in range(s_start, s_end - 8, 4):
+              foff = vm_to_foff(vm)
+              if foff is None or foff + 12 > len(sl):
+                  continue
+              w0, w1, w2 = struct.unpack_from("<III", sl, foff)
+              if w2 == 0xD61F0200 and (w1 & 0xFFC003FF) == 0xF9400210 and (w0 & 0x9F00001F) == 0x90000010:
+                  imm21 = (((w0 >> 5) & 0x7FFFF) << 2) | ((w0 >> 29) & 0x3)
+                  if imm21 & (1 << 20):
+                      imm21 -= (1 << 21)
+                  target_got = ((vm & ~0xFFF) + (imm21 << 12)) + (((w1 >> 10) & 0xFFF) * 8)
+                  got_to_stub[target_got] = (vm, foff, sl[foff:foff + 12].hex())
+
+          sym_map = {}
+          for o_idx, sym in sorted(ord_to_sym.items()):
+              g_vm, g_foff = ord_to_got.get(o_idx, (None, None))
+              st_vm, st_foff, st_hex = got_to_stub.get(g_vm, (None, None, None))
+              sym_map[sym] = {
+                  "ord": o_idx,
+                  "stub_vm": hex(st_vm) if st_vm is not None else None,
+                  "stub_foff": st_foff,
+                  "got_foff": g_foff,
+                  "stub_hex": st_hex,
+              }
+          open("work/sym_map.json", "w").write(json.dumps(sym_map, indent=2))
+          print(f"MAPPED_SYMBOLS={len(sym_map)} slice_base={base}")
+
+          out = subprocess.run(
+              ["llvm-objdump", "-d", "--no-show-raw-insn", "work/ufw_arm64.bin"],
+              capture_output=True, text=True, errors="replace"
+          ).stdout
+          lines = [ln.rstrip() for ln in out.splitlines()]
+          addr_re = re.compile(r"^\s*([0-9a-fA-F]+):")
+          idx_by_addr = {}
+          for i, ln in enumerate(lines):
+              m = addr_re.match(ln)
+              if m:
+                  idx_by_addr[int(m.group(1), 16)] = i
+
+          for label, start_vm, end_vm in [
+              ("WRAPPER_0x2da1640..0x2da1840", 0x2da1640, 0x2da1840),
+              ("REQ_ACCESS_DELEGATES_0x1238680..0x1238780", 0x1238680, 0x1238780),
+              ("EVENT_CB_DELEGATES_0x1237610..0x1237700", 0x1237610, 0x1237700),
+          ]:
+              print(f"=== {label} ===")
+              for vm in range(start_vm, end_vm + 4, 4):
+                  if vm in idx_by_addr:
+                      print(lines[idx_by_addr[vm]])
+
+          print("INSPECT_38_DONE=ok")
           PY
 
-      - name: Package isolated test IPA
+      - name: Build multi-variant test IPAs from dynamic symbol map
         run: |
-          exec > >(tee -a work/report_37.txt) 2>&1
+          exec > >(tee -a work/report_38.txt) 2>&1
           die() { echo "FAIL: $*"; exit 1; }
 
-          OUT_IPA="work/Storyteller-1.9.9-ngp_access_only_patched.ipa"
-          (cd work/unpacked && zip -r -q "../../$OUT_IPA" Payload)
-          [ -f "$OUT_IPA" ] || die "failed to create isolated patched IPA"
-          ls -lh "$OUT_IPA"
-          echo "PACKAGE_IPA_DONE=ok"
+          python3 - <<'PY'
+          import json, struct
 
-      - name: Upload report_37 and isolated patched IPA
+          sym_map = json.loads(open("work/sym_map.json").read())
+
+          patch_w0_one = struct.pack("<III", 0x52800020, 0xD65F03C0, 0xD503201F)   # mov w0, #0x1; ret; nop
+          patch_w0_zero = struct.pack("<III", 0x52800000, 0xD65F03C0, 0xD503201F)  # mov w0, #0x0; ret; nop
+          patch_x0_zero = struct.pack("<III", 0xD2800000, 0xD65F03C0, 0xD503201F)  # mov x0, #0x0; ret; nop
+
+          def apply_stub_patches(src_ufw, dst_ufw, spec):
+              raw = bytearray(open(src_ufw, "rb").read())
+              magic, = struct.unpack_from(">I", raw, 0)
+              base = 0
+              if magic == 0xCAFEBABE:
+                  nfat, = struct.unpack_from(">I", raw, 4)
+                  for i in range(nfat):
+                      o = 8 + i * 20
+                      ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw, o)
+                      if ct == 0x0100000C:
+                          base = off
+                          break
+              applied = 0
+              for sym, pbytes in spec:
+                  info = sym_map.get(sym)
+                  if not info or info["stub_foff"] is None or not info["stub_hex"]:
+                      print(f"SKIP_MISSING sym={sym}")
+                      continue
+                  abs_off = base + info["stub_foff"]
+                  expected = bytes.fromhex(info["stub_hex"])
+                  before = bytes(raw[abs_off:abs_off + 12])
+                  assert before == expected, f"mismatch at {sym}: {before.hex()} != {expected.hex()}"
+                  raw[abs_off:abs_off + 12] = pbytes
+                  applied += 1
+              open(dst_ufw, "wb").write(raw)
+              return applied
+
+          base_ufw = "work/unpacked/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework"
+
+          # Variant 1: return 1 on _ngp_request_player_access & _ngp_show_netflix_access_ui_if_necessary
+          c1 = apply_stub_patches(
+              base_ufw,
+              "work/work_ret1/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework",
+              [
+                  ("_ngp_request_player_access", patch_w0_one),
+                  ("_ngp_show_netflix_access_ui_if_necessary", patch_w0_one),
+              ],
+          )
+          print(f"VARIANT_RET1_PATCHED={c1}")
+
+          # Variant 2: return 1 on access checks + zero auth code & hide/suppress access modals
+          c2 = apply_stub_patches(
+              base_ufw,
+              "work/work_ret1_auth/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework",
+              [
+                  ("_ngp_request_player_access", patch_w0_one),
+                  ("_ngp_show_netflix_access_ui_if_necessary", patch_w0_one),
+                  ("_ngp_access_get_player_authorization_code", patch_x0_zero),
+                  ("_ngp_access_show_netflix_button", patch_w0_zero),
+                  ("_ngp_access_show_parental_gate_modal", patch_w0_zero),
+              ],
+          )
+          print(f"VARIANT_RET1_AUTH_PATCHED={c2}")
+
+          # Variant 3: early-return 0 at start of delegate callback handlers 0x12386a8, 0x12386fc, 0x123871c
+          # if instruction is not already a ret (0xd65f03c0)
+          raw3 = bytearray(open(base_ufw, "rb").read())
+          magic3, = struct.unpack_from(">I", raw3, 0)
+          base3 = 0
+          if magic3 == 0xCAFEBABE:
+              nfat3, = struct.unpack_from(">I", raw3, 4)
+              for i in range(nfat3):
+                  o = 8 + i * 20
+                  ct, cs, off, sz, al = struct.unpack_from(">IIIII", raw3, o)
+                  if ct == 0x0100000C:
+                      base3 = off
+                      break
+          cb_patched = 0
+          for cb_vm in (0x12386A8, 0x12386FC, 0x123871C):
+              abs_cb = base3 + cb_vm
+              cur_w, = struct.unpack_from("<I", raw3, abs_cb)
+              print(f"CB_CHECK vm={hex(cb_vm)} abs_off={hex(abs_cb)} word={hex(cur_w)}")
+              if cur_w != 0xD65F03C0:
+                  struct.pack_into("<II", raw3, abs_cb, 0x52800000, 0xD65F03C0)
+                  cb_patched += 1
+          open("work/work_cb/Payload/Storyteller.app/Frameworks/UnityFramework.framework/UnityFramework", "wb").write(raw3)
+          print(f"VARIANT_CB_PATCHED={cb_patched}")
+          print("MULTI_VARIANT_BUILD_DONE=ok")
+          PY
+
+          (cd work/work_ret1 && zip -r -q "../../work/Storyteller-1.9.9-ngp_access_ret1.ipa" Payload)
+          (cd work/work_ret1_auth && zip -r -q "../../work/Storyteller-1.9.9-ngp_access_and_auth_ret1.ipa" Payload)
+          (cd work/work_cb && zip -r -q "../../work/Storyteller-1.9.9-ngp_cb_handler_ret0.ipa" Payload)
+          ls -lh work/Storyteller-1.9.9-ngp_*.ipa
+          echo "PACKAGE_ALL_DONE=ok"
+
+      - name: Upload report_38 and test IPAs
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: report_37
+          name: report_38
           path: |
-            work/report_37.txt
-            work/Storyteller-1.9.9-ngp_access_only_patched.ipa
+            work/report_38.txt
+            work/Storyteller-1.9.9-ngp_access_ret1.ipa
+            work/Storyteller-1.9.9-ngp_access_and_auth_ret1.ipa
+            work/Storyteller-1.9.9-ngp_cb_handler_ret0.ipa
           retention-days: 7
